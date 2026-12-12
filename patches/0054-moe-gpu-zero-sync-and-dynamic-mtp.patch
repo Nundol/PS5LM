@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000054 Mon Sep 17 00:00:00 2001
+From: Nundol <nundol@local>
+Date: Sun, 13 Dec 2026 04:55:00 +0900
+Subject: [PATCH] moe-cache+server: GPU 1-graph zero-sync decode and dynamic n_active MTP gating (0054)
+
+Adds two opt-in, env-tunable PS5 performance breakthroughs (both default OFF,
+100% bit-identical to 0053 when unset):
+
+1. PS5LM_MOE_GPU_ZERO_SYNC=1 (+ PS5LM_MOE_DRAFT_GPU_ZERO_SYNC, PS5LM_MOE_ZERO_SYNC_FILL_PCT=85):
+   Eliminates all 40 per-layer CPU<->GPU synchronizations and 80 Split A/B
+   Vulkan submits during decode once the MoE VRAM cache is warm.
+   - Maintains direct-VRAM device tensors slot_map_dev [1, n_expert] (-1 = uncached)
+     and bias_map_zs [n_expert] updated O(1) alongside slot_map/bias_map on every
+     prefill/APR admission & eviction.
+   - When cache fill >= fill_pct and n_tokens <= opt_max_tokens, build_lookup uses
+     slot_map_dev directly on GPU (no host copy, no graph split, single continuous
+     40-layer Vulkan graph).
+   - topk_moe.comp (has_bias=2) zeroes any uncached selected expert weight and
+     strictly renormalizes surviving cached weights to sum=1.0 on GPU; 0049
+     mul_mat_vec_id skips slot=-1 cleanly.
+   - Prefill (n_tokens > opt_max_tokens) continues to use normal APR streaming,
+     automatically refreshing hot topic experts into VRAM and updating slot_map_dev.
+
+2. PS5LM_SPEC_MAX_ACTIVE_SLOTS / PS5LM_SPEC_DRAFT_N_MULTI (server-context.cpp):
+   Dynamically gates speculative MTP drafting by actual active generating slot
+   count (n_active) per step so single-slot gets full MTP K=1~2 while multi-slot
+   avoids MoE expert fanout collapse.
+---
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 7154190..3436953 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -12629,7 +12629,9 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+                      mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? GATING_FUNC_SQRT_SOFTPLUS :
+                      mode == TOPK_MOE_LATE_SOFTMAX             ? GATING_FUNC_SOFTMAX_WEIGHT :
+                                                                  GATING_FUNC_SOFTMAX;
+-    pc.has_bias = has_bias;
++    const bool zero_sync_prune = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
++                                  std::strncmp(bias->name, "moe_cache.bias_zs-", 18) == 0);
++    pc.has_bias = zero_sync_prune ? 2 : (has_bias ? 1 : 0);
+     pc.with_norm = mode == TOPK_MOE_EARLY_SOFTMAX_NORM || has_bias;
+     if (ctx->fused_topk_moe_scale) {
+         GGML_ASSERT(weights->op == GGML_OP_SCALE);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+index 5501525..bd25734 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+@@ -154,6 +154,9 @@ void main() {
+             const bool is_active = (lane < n_expert_used);
+             float my_w = is_active ? sh_prob[lane] : 0.0f;
+             const uint my_id = is_active ? sh_id[lane] : 0u;
++            if (has_bias == 2u && is_active && bias[my_id] <= 0.0f) {
++                my_w = 0.0f;
++            }
+ 
+             if (skip_early_softmax || gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+                 const float w_max = subgroupMax(is_active ? my_w : -INFINITY);
+@@ -265,6 +268,9 @@ void main() {
+         const float my_s  = is_active ? sh_sel[lane]  : -INFINITY;
+         float       my_w  = is_active ? sh_prob[lane] : 0.0f;
+         const uint  my_id = is_active ? sh_id[lane]   : 0u;
++        if (has_bias == 2u && is_active && bias[my_id] <= 0.0f) {
++            my_w = 0.0f;
++        }
+ 
+         if (skip_early_softmax || gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+             const float w_max = subgroupMax(is_active ? my_w : -INFINITY);
+@@ -482,12 +488,14 @@ void main() {
+             }
+         }
+ 
++        const bool is_cached = (has_bias != 2u) || (bias[bias_offset + max_expert] > 0.0f);
++
+         if ((k & (WARP_SIZE - 1)) == lane) {
+             const uint oslot = k / WARP_SIZE;
+             [[unroll]]
+             for (int i = 0; i < experts_per_thread; i++) {
+                 if (uint(i) == oslot) {
+-                    output_weights[i] = max_val;
++                    output_weights[i] = is_cached ? max_val : 0.0f;
+                 }
+             }
+         }
+@@ -502,7 +510,9 @@ void main() {
+             }
+ 
+             ids[ids_offset + k] = max_expert;
+-            wt_sum += max_val;
++            if (is_cached) {
++                wt_sum += max_val;
++            }
+         }
+     }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5d02a1d..88d5ef1 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1944,7 +1944,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    const int  gf_idx     = n_outputs > 0 ? 1 : 0;
++    const bool cur_moe_zs = (moe_cache != nullptr) && moe_cache->is_zero_sync_active(ubatch.n_tokens);
++
++    if (!graph_reuse_disable && gf_res_prev_active == res &&
++        gf_res_prev_moe_zs[gf_idx] == cur_moe_zs && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         // with pipeline parallelism, the previous graph_compute_async may still be running
+@@ -1981,6 +1985,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         }
+ 
+         gf_res_prev_active = res;
++        gf_res_prev_moe_zs[gf_idx] = cur_moe_zs;
+     }
+ 
+     // set the input data for the input tensors
+diff --git a/src/llama-context.h b/src/llama-context.h
+index dc86dca..47d1d32 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -512,6 +512,7 @@ private:
+     llm_graph_result_ptr gf_res_reserve;
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
++    std::array<bool, 2> gf_res_prev_moe_zs = { false, false };
+ 
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index ef52328..0ceb251 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -35,7 +35,9 @@ struct moe_cache_lru {
+     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
+     // the experts computed on the CPU read zero slots after the cached ones on the device
+     std::vector<int32_t *> slot_map;
+-    std::vector<float *>   bias_map; // [n_layer] direct-VRAM selection bias map [n_expert], nullptr when disabled
++    std::vector<float *>   bias_map;     // [n_layer] direct-VRAM selection bias map [n_expert], nullptr when disabled
++    std::vector<float *>   bias_map_zs;  // [n_layer] direct-VRAM zero-sync bias map [n_expert] (has_bias=2 GPU renorm)
++    std::vector<int32_t *> slot_map_dev; // [n_layer] direct-VRAM slot map [n_expert] (-1 = uncached)
+     float                  bias_val = 0.0f;
+     std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
+ 
+@@ -77,6 +79,8 @@ struct moe_cache_lru {
+         this->empty    = n_slots;
+         slot_map.assign(n_layer, nullptr);
+         bias_map.assign(n_layer, nullptr);
++        bias_map_zs.assign(n_layer, nullptr);
++        slot_map_dev.assign(n_layer, nullptr);
+         key_of.assign(n_slots, -1);
+         prev.resize(n_slots);
+         next.resize(n_slots);
+@@ -343,6 +347,12 @@ struct moe_cache_lru {
+                 if (!bias_map.empty() && bias_map[old_il] != nullptr) {
+                     bias_map[old_il][old_e] = 0.0f;
+                 }
++                if (!bias_map_zs.empty() && bias_map_zs[old_il] != nullptr) {
++                    bias_map_zs[old_il][old_e] = 0.0f;
++                }
++                if (!slot_map_dev.empty() && slot_map_dev[old_il] != nullptr) {
++                    slot_map_dev[old_il][old_e] = -1;
++                }
+             } else {
+                 n_filled++;
+             }
+@@ -352,6 +362,12 @@ struct moe_cache_lru {
+             if (!bias_map.empty() && bias_map[il] != nullptr) {
+                 bias_map[il][e] = bias_val;
+             }
++            if (!bias_map_zs.empty() && bias_map_zs[il] != nullptr) {
++                bias_map_zs[il][e] = bias_val;
++            }
++            if (!slot_map_dev.empty() && slot_map_dev[il] != nullptr) {
++                slot_map_dev[il][e] = s;
++            }
+             if (is_prefill) {
+                 transient[s] = 1;
+                 move_lru(s, 0);
+@@ -450,6 +466,10 @@ struct llama_moe_cache::impl {
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+         ggml_tensor * bias_map = nullptr;   // F32 [n_expert] in device memory (direct-VRAM cache_bias)
+         float *       bias_host_ptr  = nullptr;
++        ggml_tensor * bias_map_zs = nullptr; // F32 [n_expert] in device memory (0054 zero-sync has_bias=2)
++        float *       bias_zs_host_ptr = nullptr;
++        ggml_tensor * slot_map_dev = nullptr; // I32 [1, n_expert] in device memory (0054 zero-sync slot map)
++        int32_t *     slot_map_dev_host_ptr = nullptr;
+         ggml_tensor * weights_tensor = nullptr; // F32 [1, n_expert_used, n_tokens] for tail-cold skip + renorm
+         ggml_tensor * slot_map_hit  = nullptr; // Phase-1 decode overlap slot map (hits valid, misses -1)
+         ggml_tensor * slot_map_miss = nullptr; // Phase-2 decode overlap slot map (misses valid, hits -1)
+@@ -628,6 +648,11 @@ struct llama_moe_cache::impl {
+     uint64_t stats_skipped_exp = 0;
+     uint64_t stats_skip_zero_layers = 0;
+ 
++    // 0054: GPU-side 1-graph zero-sync decode (device-resident slot_map_dev + GPU uncached renorm)
++    bool         gpu_zero_sync      = false;
++    int32_t      zero_sync_fill_pct = 85;
++    mutable bool zero_sync_logged   = false;
++
+     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
+     FILE * trace = nullptr;
+ 
+@@ -691,6 +716,17 @@ struct llama_moe_cache::impl {
+         if (const char * e = getenv("PS5LM_MOE_OPT_MAX_TOKENS"); e != nullptr && *e != '\0') {
+             opt_max_tok = std::clamp<int64_t>(atoll(e), 1, 32);
+         }
++        if (const char * e = getenv("PS5LM_MOE_GPU_ZERO_SYNC"); e != nullptr && *e != '\0') {
++            gpu_zero_sync = atoi(e) != 0;
++        }
++        if (only_mtp) {
++            if (const char * e = getenv("PS5LM_MOE_DRAFT_GPU_ZERO_SYNC"); e != nullptr && *e != '\0') {
++                gpu_zero_sync = atoi(e) != 0;
++            }
++        }
++        if (const char * e = getenv("PS5LM_MOE_ZERO_SYNC_FILL_PCT"); e != nullptr && *e != '\0') {
++            zero_sync_fill_pct = std::clamp(atoi(e), 10, 100);
++        }
+ 
+         // deterministically split total --moe-cache-size between main layers and MTP layers when MTP experts exist
+         size = compute_mtp_budget_split(size, only_mtp);
+@@ -910,7 +946,9 @@ struct llama_moe_cache::impl {
+                 continue;
+             }
+             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (cache_bias > 0.0f ? g.layers.size() : 0);
++            const bool need_bias = (cache_bias > 0.0f) || gpu_zero_sync;
++            const size_t extra_per_layer = (need_bias ? 1 : 0) + (gpu_zero_sync ? 2 : 0);
++            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + extra_per_layer * g.layers.size();
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+         }
+         if (n_tensors_host == 0) {
+@@ -969,10 +1007,16 @@ struct llama_moe_cache::impl {
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+                 }
+-                if (cache_bias > 0.0f) {
++                if (cache_bias > 0.0f || gpu_zero_sync) {
+                     l.bias_map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
+                     ggml_format_name(l.bias_map, "moe_cache.bias_map-%d", il);
+                 }
++                if (gpu_zero_sync) {
++                    l.bias_map_zs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
++                    ggml_format_name(l.bias_map_zs, "moe_cache.bias_zs-%d", il);
++                    l.slot_map_dev = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
++                    ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
++                }
+                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
+                 layer_of[l.slot_map] = { il, false, 0 };
+@@ -1053,18 +1097,31 @@ struct llama_moe_cache::impl {
+                 if (any_bank && all_mapped) {
+                     d.direct_vram = true;
+                     d.staging_size = 0;
+-                    if (cache_bias > 0.0f) {
++                    if (cache_bias > 0.0f || gpu_zero_sync) {
+                         for (group & g : groups) {
+                             if (g.id != (int32_t) id || g.n_slots == 0) {
+                                 continue;
+                             }
+-                            g.lru.bias_val = cache_bias;
++                            g.lru.bias_val = (cache_bias > 0.0f) ? cache_bias : 1e-7f;
+                             for (int32_t il : g.layers) {
+                                 if (layers[il].bias_map != nullptr) {
+                                     float * bp = (float *) ggml_backend_tensor_host_ptr(layers[il].bias_map);
+                                     layers[il].bias_host_ptr = bp;
+                                     g.lru.bias_map[il] = bp;
+                                 }
++                                if (layers[il].bias_map_zs != nullptr) {
++                                    float * bzp = (float *) ggml_backend_tensor_host_ptr(layers[il].bias_map_zs);
++                                    layers[il].bias_zs_host_ptr = bzp;
++                                    g.lru.bias_map_zs[il] = bzp;
++                                }
++                                if (layers[il].slot_map_dev != nullptr) {
++                                    int32_t * sp = (int32_t *) ggml_backend_tensor_host_ptr(layers[il].slot_map_dev);
++                                    layers[il].slot_map_dev_host_ptr = sp;
++                                    g.lru.slot_map_dev[il] = sp;
++                                    if (sp != nullptr) {
++                                        std::fill(sp, sp + g.lru.n_expert, -1);
++                                    }
++                                }
+                             }
+                         }
+                     }
+@@ -1159,9 +1216,9 @@ struct llama_moe_cache::impl {
+             for (const device & d : devices) {
+                 any_direct |= d.direct_vram;
+             }
+-            if (cache_bias > 0.0f || skip_weight > 0.0f) {
+-                LLAMA_LOG_INFO("%s: %s routing opt (0053): cache_bias=%.3f, skip_weight=%.3f (min_keep=%d, max_skip=%d, max_tok=%lld, direct_vram=%d)\n",
+-                    __func__, is_mtp_cache ? "MTP" : "main", cache_bias, skip_weight, skip_min_keep, skip_max_skip, (long long) opt_max_tok, any_direct ? 1 : 0);
++            if (cache_bias > 0.0f || skip_weight > 0.0f || gpu_zero_sync) {
++                LLAMA_LOG_INFO("%s: %s routing opt (0053/0054): cache_bias=%.3f, skip_weight=%.3f (min_keep=%d, max_skip=%d, max_tok=%lld, direct_vram=%d, gpu_zero_sync=%d, fill_pct=%d)\n",
++                    __func__, is_mtp_cache ? "MTP" : "main", cache_bias, skip_weight, skip_min_keep, skip_max_skip, (long long) opt_max_tok, any_direct ? 1 : 0, gpu_zero_sync ? 1 : 0, zero_sync_fill_pct);
+             }
+             if (any_direct) {
+                 apr_overlap_gpu = true;
+@@ -2891,13 +2948,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     if (slot_map == nullptr) {
+         return {};
+     }
+-    const bool use_overlap = layer.allow_overlap && pimpl->apr_overlap_gpu &&
++    const bool use_zero_sync = pimpl->gpu_zero_sync && is_zero_sync_active(selected_experts->ne[1]) &&
++                               cpu_map == nullptr &&
++                               pimpl->layers[il].slot_map_dev != nullptr &&
++                               pimpl->layers[il].slot_map_dev_host_ptr != nullptr;
++    const bool use_overlap = !use_zero_sync && layer.allow_overlap && pimpl->apr_overlap_gpu &&
+                              selected_experts->ne[1] <= 8 && cpu_map == nullptr &&
+                              !pimpl->layers[il].srcs.empty() &&
+                              pimpl->devices[pimpl->groups[pimpl->layers[il].ig].id].direct_vram &&
+                              pimpl->layers[il].slot_map_hit != nullptr &&
+                              pimpl->layers[il].slot_map_miss != nullptr;
+-    if (use_overlap) {
++    if (use_zero_sync) {
++        slot_map = pimpl->layers[il].slot_map_dev;
++    } else if (use_overlap) {
+         slot_map = pimpl->layers[il].slot_map_hit;
+     }
+     pimpl->layers[il].weights_tensor = (!layer.weight_before_ffn && layer.weights != nullptr &&
+@@ -2940,7 +3003,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+         ids = ggml_cont(ctx0, ids);
+     }
+     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+-    if (ggml_nbytes(ids) <= impl::RB_IDS_CAP) {
++    if (!use_zero_sync && ggml_nbytes(ids) <= impl::RB_IDS_CAP) {
+         void * p = nullptr;
+         if (ggml_backend_graph_register_readback(pimpl->backend(il), ids, 0, &p)) {
+             pimpl->rb_ptrs[il].ids_tensor = ids;
+@@ -3017,7 +3080,47 @@ bool llama_moe_cache::overlap_enabled() const {
+     return pimpl->apr_overlap_gpu;
+ }
+ 
++bool llama_moe_cache::is_zero_sync_active(int64_t n_tokens) const {
++    if (!pimpl->gpu_zero_sync || n_tokens <= 0 || n_tokens > pimpl->opt_max_tok ||
++        pimpl->n_zero != 0 || pimpl->groups.empty()) {
++        return false;
++    }
++    bool any_group = false;
++    for (const auto & g : pimpl->groups) {
++        if (g.n_slots == 0) {
++            continue;
++        }
++        any_group = true;
++        if (!pimpl->devices[g.id].direct_vram) {
++            return false;
++        }
++        if ((int64_t) g.lru.n_filled * 100 < (int64_t) g.n_slots * (int64_t) pimpl->zero_sync_fill_pct) {
++            return false;
++        }
++        for (int32_t il : g.layers) {
++            if (pimpl->layers[il].slot_map_dev == nullptr || pimpl->layers[il].slot_map_dev_host_ptr == nullptr ||
++                pimpl->layers[il].bias_map_zs  == nullptr || pimpl->layers[il].bias_zs_host_ptr      == nullptr) {
++                return false;
++            }
++        }
++    }
++    if (any_group && !pimpl->zero_sync_logged) {
++        pimpl->zero_sync_logged = true;
++        LLAMA_LOG_INFO("llama_moe_cache: %s GPU zero-sync ENGAGED (0054: 1-graph decode, zero per-layer CPU sync, fill_pct>=%d%%)\n",
++            pimpl->is_mtp_cache ? "MTP" : "main", pimpl->zero_sync_fill_pct);
++    }
++    return any_group;
++}
++
+ ggml_tensor * llama_moe_cache::get_bias_tensor(int32_t il, int64_t n_tokens) const {
++    if (is_zero_sync_active(n_tokens)) {
++        if (il >= 0 && (size_t) il < pimpl->layers.size()) {
++            const auto & l = pimpl->layers[il];
++            if (l.ig >= 0 && l.bias_map_zs != nullptr && l.bias_zs_host_ptr != nullptr) {
++                return l.bias_map_zs;
++            }
++        }
++    }
+     if (pimpl->cache_bias <= 0.0f || n_tokens > pimpl->opt_max_tok) {
+         return nullptr;
+     }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 94c5778..3f506f8 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -74,6 +74,9 @@ public:
+     // per-layer VRAM residency bias tensor [n_expert] when PS5LM_MOE_CACHE_BIAS > 0 and n_tokens <= opt_max_tokens
+     ggml_tensor * get_bias_tensor(int32_t il, int64_t n_tokens) const;
+ 
++    // true when 0054 GPU-side 1-graph zero-sync decode is armed and cache is warm for n_tokens
++    bool is_zero_sync_active(int64_t n_tokens) const;
++
+     // ggml_backend_sched copy callback, returns false if src is not a slot map
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index bbfbcf3..4b5668a 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4333,14 +4333,35 @@ private:
+             }
+ 
+             generating.push_back(&slot);
++        });
+ 
+-            if (spec) {
++        if (spec) {
++            // 0054: dynamic n_active MTP gating (prevents multi-slot MoE fanout stall/collapse)
++            static const int spec_max_active = []() {
++                const char * e = getenv("PS5LM_SPEC_MAX_ACTIVE_SLOTS");
++                return (e && *e) ? std::max(0, atoi(e)) : 0;
++            }();
++            static const int spec_draft_n_multi = []() {
++                const char * e = getenv("PS5LM_SPEC_DRAFT_N_MULTI");
++                return (e && *e) ? std::max(-1, atoi(e)) : -1;
++            }();
++            const int n_active_gen = (int) generating.size();
++            const bool gate_off_new_drafts = (spec_max_active > 0 && n_active_gen > spec_max_active);
++
++            iterate(generating, [&](server_slot & slot) {
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+ 
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (n_draft_max > 0 && slot.spec_draft.empty()) {
++                    if (gate_off_new_drafts) {
++                        n_draft_max = 0;
++                    } else if (n_active_gen >= 2 && spec_draft_n_multi >= 0) {
++                        n_draft_max = std::min(n_draft_max, spec_draft_n_multi);
++                    }
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4387,8 +4408,8 @@ private:
+                 } else {
+                     common_speculative_flush(spec.get(), slot.id);
+                 }
+-            }
+-        });
++            });
++        }
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
