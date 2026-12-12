@@ -1,0 +1,576 @@
+From 0000000000000000000000000000000000000053 Mon Sep 17 00:00:00 2001
+From: Nundol <nundol@local>
+Date: Sun, 13 Dec 2026 03:12:00 +0900
+Subject: [PATCH] moe-cache: add live-tunable cache-bias and tail-cold skip-weight (0053)
+
+Adds two opt-in, env-tunable APR miss-reduction optimizations for PS5LM:
+1. PS5LM_MOE_CACHE_BIAS / PS5LM_MOE_DRAFT_CACHE_BIAS:
+   Maintains a per-layer direct-VRAM selection bias map [n_expert] updated
+   O(1) on cache eviction/admission. Applied ONLY to selection score (via
+   fused Vulkan TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS); final Softmax weights
+   remain 100% unbiased.
+2. PS5LM_MOE_SKIP_WEIGHT / PS5LM_MOE_DRAFT_SKIP_WEIGHT (+ MIN_KEEP=2, MAX_SKIP=4):
+   Skips uncached low-weight tail experts (always protecting top min_keep by
+   true raw router weight, batch-safe 2-pass) and strictly renormalizes
+   surviving weights in-place before Split A/B. Skipped experts get slot=-1
+   (shader early-exit) and trigger skip_zero_miss when all misses are pruned.
+All options default to 0 (disabled, bit-identical to 0052 when unset).
+---
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index cfc9a6b..18f182c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -539,6 +539,11 @@ static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax_norm{ GGM
+                                                                              GGML_OP_SUM_ROWS, GGML_OP_CLAMP,    GGML_OP_DIV,
+                                                                              GGML_OP_RESHAPE };
+ 
++static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax_norm_bias{ GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ADD,
++                                                                                  GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
++                                                                                  GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
++                                                                                  GGML_OP_DIV,      GGML_OP_RESHAPE };
++
+ static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ADD,
+                                                                             GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
+                                                                             GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
+@@ -667,6 +672,7 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_late_softmax
+ enum topk_moe_mode {
+     TOPK_MOE_EARLY_SOFTMAX,
+     TOPK_MOE_EARLY_SOFTMAX_NORM,
++    TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS,
+     TOPK_MOE_LATE_SOFTMAX,
+     TOPK_MOE_SIGMOID_NORM_BIAS,
+     TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS,
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e131879..7154190 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -12561,13 +12561,13 @@ void ggml_vk_soft_max_back(ggml_backend_vk_context * ctx, vk_context& subctx, co
+ 
+ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     topk_moe_mode mode = ctx->fused_topk_moe_mode;
+-    const bool has_bias = mode == TOPK_MOE_SIGMOID_NORM_BIAS || mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS;
++    const bool has_bias = mode == TOPK_MOE_SIGMOID_NORM_BIAS || mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS || mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS;
+     ggml_tensor * logits = cgraph->nodes[node_idx + 0]->src[0];
+-    ggml_tensor * bias = mode == TOPK_MOE_SIGMOID_NORM_BIAS       ? cgraph->nodes[node_idx + 2]->src[1] :
++    ggml_tensor * bias = (mode == TOPK_MOE_SIGMOID_NORM_BIAS || mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS) ? cgraph->nodes[node_idx + 2]->src[1] :
+                          mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? cgraph->nodes[node_idx + 3]->src[1] :
+                                                                    logits;
+     ggml_tensor * weights = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+-    ggml_tensor * ids = mode == TOPK_MOE_SIGMOID_NORM_BIAS       ? cgraph->nodes[node_idx + 4] :
++    ggml_tensor * ids = (mode == TOPK_MOE_SIGMOID_NORM_BIAS || mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS) ? cgraph->nodes[node_idx + 4] :
+                         mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? cgraph->nodes[node_idx + 5] :
+                         mode == TOPK_MOE_LATE_SOFTMAX             ? cgraph->nodes[node_idx + 1] :
+                                                                    cgraph->nodes[node_idx + 3];
+@@ -12607,7 +12607,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+         pc.clamp_min = ggml_get_op_params_f32(clamp, 0);
+         pc.clamp_max = ggml_get_op_params_f32(clamp, 1);
+     }
+-    if (mode == TOPK_MOE_SIGMOID_NORM_BIAS) {
++    if (mode == TOPK_MOE_SIGMOID_NORM_BIAS || mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS) {
+         ggml_tensor * clamp = cgraph->nodes[node_idx + 8];
+         GGML_ASSERT(clamp->op == GGML_OP_CLAMP);
+         pc.clamp_min = ggml_get_op_params_f32(clamp, 0);
+@@ -15508,6 +15508,16 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
+         get_rows = cgraph->nodes[node_idx + 4];
+         argsort = cgraph->nodes[node_idx + 2];
+         break;
++    case TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS:
++        softmax = cgraph->nodes[node_idx + 0];
++        weights = cgraph->nodes[node_idx + 10];
++        get_rows = cgraph->nodes[node_idx + 5];
++        argsort = cgraph->nodes[node_idx + 3];
++        if (ggml_nrows(cgraph->nodes[node_idx + 2]->src[1]) != 1 ||
++            !ggml_is_contiguous(cgraph->nodes[node_idx + 2]->src[1])) {
++            return false;
++        }
++        break;
+     case TOPK_MOE_SIGMOID_NORM_BIAS:
+         softmax = cgraph->nodes[node_idx + 0]; // really sigmoid
+         weights = cgraph->nodes[node_idx + 10];
+@@ -15564,6 +15574,7 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
+     ggml_tensor * selection_probs = argsort->src[0];
+ 
+     if (probs != selection_probs &&
++        mode != TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
+         mode != TOPK_MOE_SIGMOID_NORM_BIAS &&
+         mode != TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS) {
+         return false;
+@@ -16298,7 +16309,15 @@ static bool ggml_vk_record_graph_nodes(ggml_backend_vk_context * ctx, ggml_cgrap
+                     break;
+                 }
+                 case GGML_OP_SOFT_MAX: {
+-                    if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax_norm, { i + 3, i + 9 }) &&
++                    if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax_norm_bias, { i + 4, i + 10 }) &&
++                        ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
++                        ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS)) {
++                        ctx->num_additional_fused_ops = topk_moe_early_softmax_norm_bias.size() - 1;
++                        ctx->fused_ops_write_mask |= 1 << 4;
++                        ctx->fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS;
++                        fusion_string = "TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS";
++                        std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++                    } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax_norm, { i + 3, i + 9 }) &&
+                         ggml_check_edges(cgraph, i, topk_moe_early_softmax_norm_edges) &&
+                         ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM)) {
+                         ctx->num_additional_fused_ops = topk_moe_early_softmax_norm.size() - 1;
+@@ -16852,6 +16871,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             return keep_pattern(pattern);
+         };
+ 
++        if (keep_topk_moe_pattern(topk_moe_early_softmax_norm_bias)) {
++            continue;
++        }
+         if (keep_topk_moe_pattern(topk_moe_early_softmax_norm)) {
+             continue;
+         }
+@@ -16927,7 +16949,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 }
+                 return false;
+             };
+-            if (match_pattern(topk_moe_early_softmax_norm, j) ||
++            if (match_pattern(topk_moe_early_softmax_norm_bias, j) ||
++                match_pattern(topk_moe_early_softmax_norm, j) ||
+                 match_pattern(topk_moe_sigmoid_norm_bias, j) ||
+                 match_pattern(topk_moe_sqrt_softplus_norm_bias, j) ||
+                 match_pattern(topk_moe_early_softmax, j) ||
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 5d08e9c..6852e03 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2592,6 +2592,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+     cb(probs, "ffn_moe_probs", il);
+ 
++    // optional MoE cache residency selection bias (pick-score only; probs stay unbiased for final weights)
++    if (exp_probs_b == nullptr && moe_cache != nullptr &&
++        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && selected_experts_in == nullptr) {
++        exp_probs_b = moe_cache->get_bias_tensor(il, n_tokens);
++    }
++
+     // add experts selection bias - introduced in DeepSeek V3
+     // leave probs unbiased as it's later used to get expert weights
+     ggml_tensor * selection_probs = probs;
+@@ -2715,7 +2721,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     const bool allow_overlap = (n_tokens <= 8 && down_exps_b == nullptr && up_exps_b == nullptr &&
+                                 gate_exps_b == nullptr && gate_up_exps_b == nullptr && post_exp_norm == nullptr);
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, allow_overlap }, selected_experts);
++        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, allow_overlap, weights }, selected_experts);
+ 
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 54bbab5..ef52328 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -35,6 +35,8 @@ struct moe_cache_lru {
+     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
+     // the experts computed on the CPU read zero slots after the cached ones on the device
+     std::vector<int32_t *> slot_map;
++    std::vector<float *>   bias_map; // [n_layer] direct-VRAM selection bias map [n_expert], nullptr when disabled
++    float                  bias_val = 0.0f;
+     std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
+ 
+     // one LRU list per class, the head is the least recently used end
+@@ -74,6 +76,7 @@ struct moe_cache_lru {
+         this->n_slots  = n_slots;
+         this->empty    = n_slots;
+         slot_map.assign(n_layer, nullptr);
++        bias_map.assign(n_layer, nullptr);
+         key_of.assign(n_slots, -1);
+         prev.resize(n_slots);
+         next.resize(n_slots);
+@@ -244,6 +247,9 @@ struct moe_cache_lru {
+         }
+         uniq.clear();
+         for (size_t i = 0; i < n_ids; ++i) {
++            if (ids[i] < 0) {
++                continue; // tail-cold skipped expert
++            }
+             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
+             if (seen[ids[i]] != seen_gen) {
+                 seen[ids[i]]     = seen_gen;
+@@ -331,13 +337,21 @@ struct moe_cache_lru {
+         for (int32_t e : misses) {
+             const int32_t s = victim(il);
+             if (key_of[s] >= 0) {
+-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++                const int32_t old_il = key_layer(key_of[s]);
++                const int32_t old_e  = key_expert(key_of[s]);
++                slot_map[old_il][old_e] = empty;
++                if (!bias_map.empty() && bias_map[old_il] != nullptr) {
++                    bias_map[old_il][old_e] = 0.0f;
++                }
+             } else {
+                 n_filled++;
+             }
+             const int32_t key = make_key(il, e);
+             key_of[s] = key;
+             slots[e]  = s;
++            if (!bias_map.empty() && bias_map[il] != nullptr) {
++                bias_map[il][e] = bias_val;
++            }
+             if (is_prefill) {
+                 transient[s] = 1;
+                 move_lru(s, 0);
+@@ -434,6 +448,9 @@ struct llama_moe_cache::impl {
+     struct layer {
+         int32_t ig = -1;                    // -1 if the layer is not cached
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
++        ggml_tensor * bias_map = nullptr;   // F32 [n_expert] in device memory (direct-VRAM cache_bias)
++        float *       bias_host_ptr  = nullptr;
++        ggml_tensor * weights_tensor = nullptr; // F32 [1, n_expert_used, n_tokens] for tail-cold skip + renorm
+         ggml_tensor * slot_map_hit  = nullptr; // Phase-1 decode overlap slot map (hits valid, misses -1)
+         ggml_tensor * slot_map_miss = nullptr; // Phase-2 decode overlap slot map (misses valid, hits -1)
+         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
+@@ -597,6 +614,20 @@ struct llama_moe_cache::impl {
+     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
+     int32_t  n_zero    = 0; // zero slots per group
+ 
++    // 0053: cache-aware routing bias (pick-score only) & tail-cold skip with mandatory renormalization
++    bool     is_mtp_cache  = false;
++    float    cache_bias    = 0.0f;
++    float    skip_weight   = 0.0f;
++    int32_t  skip_min_keep = 2;
++    int32_t  skip_max_skip = 4;
++    int64_t  opt_max_tok   = 8;
++    std::vector<int32_t> plan_ids;
++    std::vector<int32_t> skipped_experts;
++    std::vector<uint8_t> skip_forced;
++    std::vector<float>   w_buf;
++    uint64_t stats_skipped_exp = 0;
++    uint64_t stats_skip_zero_layers = 0;
++
+     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
+     FILE * trace = nullptr;
+ 
+@@ -634,6 +665,33 @@ struct llama_moe_cache::impl {
+             throw std::runtime_error("MoE cache requires a MoE model");
+         }
+ 
++        is_mtp_cache = only_mtp;
++        if (const char * e = getenv("PS5LM_MOE_CACHE_BIAS"); e != nullptr && *e != '\0') {
++            cache_bias = std::clamp((float) atof(e), 0.0f, 1.0f);
++        }
++        if (only_mtp) {
++            if (const char * e = getenv("PS5LM_MOE_DRAFT_CACHE_BIAS"); e != nullptr && *e != '\0') {
++                cache_bias = std::clamp((float) atof(e), 0.0f, 1.0f);
++            }
++        }
++        if (const char * e = getenv("PS5LM_MOE_SKIP_WEIGHT"); e != nullptr && *e != '\0') {
++            skip_weight = std::clamp((float) atof(e), 0.0f, 0.5f);
++        }
++        if (only_mtp) {
++            if (const char * e = getenv("PS5LM_MOE_DRAFT_SKIP_WEIGHT"); e != nullptr && *e != '\0') {
++                skip_weight = std::clamp((float) atof(e), 0.0f, 0.5f);
++            }
++        }
++        if (const char * e = getenv("PS5LM_MOE_SKIP_MIN_KEEP"); e != nullptr && *e != '\0') {
++            skip_min_keep = std::clamp(atoi(e), 1, 8);
++        }
++        if (const char * e = getenv("PS5LM_MOE_SKIP_MAX_SKIP"); e != nullptr && *e != '\0') {
++            skip_max_skip = std::clamp(atoi(e), 0, 7);
++        }
++        if (const char * e = getenv("PS5LM_MOE_OPT_MAX_TOKENS"); e != nullptr && *e != '\0') {
++            opt_max_tok = std::clamp<int64_t>(atoll(e), 1, 32);
++        }
++
+         // deterministically split total --moe-cache-size between main layers and MTP layers when MTP experts exist
+         size = compute_mtp_budget_split(size, only_mtp);
+ 
+@@ -852,7 +910,7 @@ struct llama_moe_cache::impl {
+                 continue;
+             }
+             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
++            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (cache_bias > 0.0f ? g.layers.size() : 0);
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+         }
+         if (n_tensors_host == 0) {
+@@ -911,6 +969,10 @@ struct llama_moe_cache::impl {
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+                 }
++                if (cache_bias > 0.0f) {
++                    l.bias_map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
++                    ggml_format_name(l.bias_map, "moe_cache.bias_map-%d", il);
++                }
+                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
+                 layer_of[l.slot_map] = { il, false, 0 };
+@@ -991,6 +1053,21 @@ struct llama_moe_cache::impl {
+                 if (any_bank && all_mapped) {
+                     d.direct_vram = true;
+                     d.staging_size = 0;
++                    if (cache_bias > 0.0f) {
++                        for (group & g : groups) {
++                            if (g.id != (int32_t) id || g.n_slots == 0) {
++                                continue;
++                            }
++                            g.lru.bias_val = cache_bias;
++                            for (int32_t il : g.layers) {
++                                if (layers[il].bias_map != nullptr) {
++                                    float * bp = (float *) ggml_backend_tensor_host_ptr(layers[il].bias_map);
++                                    layers[il].bias_host_ptr = bp;
++                                    g.lru.bias_map[il] = bp;
++                                }
++                            }
++                        }
++                    }
+                     continue;
+                 }
+                 for (group & g : groups) {
+@@ -1082,6 +1159,10 @@ struct llama_moe_cache::impl {
+             for (const device & d : devices) {
+                 any_direct |= d.direct_vram;
+             }
++            if (cache_bias > 0.0f || skip_weight > 0.0f) {
++                LLAMA_LOG_INFO("%s: %s routing opt (0053): cache_bias=%.3f, skip_weight=%.3f (min_keep=%d, max_skip=%d, max_tok=%lld, direct_vram=%d)\n",
++                    __func__, is_mtp_cache ? "MTP" : "main", cache_bias, skip_weight, skip_min_keep, skip_max_skip, (long long) opt_max_tok, any_direct ? 1 : 0);
++            }
+             if (any_direct) {
+                 apr_overlap_gpu = true;
+                 if (const char * ov = getenv("LLAMA_APR_OVERLAP_GPU"); ov != nullptr && *ov != '\0') {
+@@ -2096,11 +2177,135 @@ struct llama_moe_cache::impl {
+             l.cpu_acc = acc & 0xffff;
+             return (size_t) (acc >> 16);
+         };
++        skipped_experts.clear();
++        const int32_t * plan_ptr = ids.data();
++        const int64_t n_tok_cur  = sel->src[0]->ne[1];
++        if (skip_weight > 0.0f && skip_max_skip > 0 && n_tok_cur <= opt_max_tok &&
++            n_used > skip_min_keep && n_used <= 16 &&
++            l.weights_tensor != nullptr && (size_t) ggml_nelements(l.weights_tensor) == ids.size()) {
++            const size_t w_bytes = ggml_nbytes(l.weights_tensor);
++            w_buf.resize(ids.size());
++            void * w_host = devices[g.id].direct_vram ? ggml_backend_tensor_host_ptr(l.weights_tensor) : nullptr;
++            if (w_host != nullptr) {
++                std::memcpy(w_buf.data(), w_host, w_bytes);
++            } else {
++                ggml_backend_tensor_get_async(backend, l.weights_tensor, w_buf.data(), 0, w_bytes);
++                ggml_backend_synchronize(backend);
++            }
++            const int32_t * cur_slots = g.lru.slot_map[il];
++            const int32_t n_exp = g.lru.n_expert;
++            skip_forced.assign((size_t) n_exp, 0);
++
++            // Pass 1: find cold experts forced by any token in this ubatch (top min_keep by true raw weight,
++            // weight >= skip_weight * orig_sum, or beyond max_skip)
++            int ord[16];
++            for (int64_t t = 0; t < n_tok_cur; ++t) {
++                const size_t base = (size_t) t * (size_t) n_used;
++                float orig_sum = 0.0f;
++                for (int k = 0; k < n_used; ++k) {
++                    orig_sum += w_buf[base + k];
++                    ord[k] = k;
++                }
++                // Insertion sort ord[] descending by true raw router weight w_buf
++                for (int i = 1; i < n_used; ++i) {
++                    int key_k = ord[i];
++                    float key_w = w_buf[base + key_k];
++                    int j = i - 1;
++                    while (j >= 0 && w_buf[base + ord[j]] < key_w) {
++                        ord[j + 1] = ord[j];
++                        --j;
++                    }
++                    ord[j + 1] = key_k;
++                }
++                const float thr = skip_weight * (orig_sum > 1e-6f ? orig_sum : 1.0f);
++                // Lowest-weight cold tail candidates up to skip_max_skip can be skipped; all other cold experts are forced
++                int cand_skip = 0;
++                uint32_t skip_mask = 0;
++                for (int r = n_used - 1; r >= skip_min_keep && cand_skip < skip_max_skip; --r) {
++                    const int k = ord[r];
++                    const int32_t e = ids[base + k];
++                    if (e >= 0 && e < n_exp && cur_slots[e] >= g.n_slots && w_buf[base + k] < thr) {
++                        skip_mask |= (1u << k);
++                        cand_skip++;
++                    }
++                }
++                for (int k = 0; k < n_used; ++k) {
++                    const int32_t e = ids[base + k];
++                    if (e >= 0 && e < n_exp && cur_slots[e] >= g.n_slots && ((skip_mask >> k) & 1u) == 0u) {
++                        skip_forced[e] = 1;
++                    }
++                }
++            }
++
++            // Pass 2: skip non-forced cold tail experts & strictly renormalize surviving weights
++            plan_ids = ids;
++            bool w_dirty = false;
++            for (int64_t t = 0; t < n_tok_cur; ++t) {
++                const size_t base = (size_t) t * (size_t) n_used;
++                float orig_sum = 0.0f;
++                for (int k = 0; k < n_used; ++k) {
++                    orig_sum += w_buf[base + k];
++                    ord[k] = k;
++                }
++                for (int i = 1; i < n_used; ++i) {
++                    int key_k = ord[i];
++                    float key_w = w_buf[base + key_k];
++                    int j = i - 1;
++                    while (j >= 0 && w_buf[base + ord[j]] < key_w) {
++                        ord[j + 1] = ord[j];
++                        --j;
++                    }
++                    ord[j + 1] = key_k;
++                }
++                const float thr = skip_weight * (orig_sum > 1e-6f ? orig_sum : 1.0f);
++                int tok_skipped = 0;
++                for (int r = n_used - 1; r >= skip_min_keep && tok_skipped < skip_max_skip; --r) {
++                    const int k = ord[r];
++                    const int32_t e = plan_ids[base + k];
++                    if (e >= 0 && e < n_exp && cur_slots[e] >= g.n_slots && !skip_forced[e] && w_buf[base + k] < thr) {
++                        plan_ids[base + k] = -1;
++                        w_buf[base + k] = 0.0f;
++                        skipped_experts.push_back(e);
++                        tok_skipped++;
++                        w_dirty = true;
++                        stats_skipped_exp++;
++                    }
++                }
++                if (tok_skipped > 0) {
++                    float kept_sum = 0.0f;
++                    for (int k = 0; k < n_used; ++k) {
++                        if (plan_ids[base + k] >= 0) {
++                            kept_sum += w_buf[base + k];
++                        }
++                    }
++                    if (kept_sum > 1e-6f) {
++                        const float renorm = orig_sum / kept_sum;
++                        for (int k = 0; k < n_used; ++k) {
++                            if (plan_ids[base + k] >= 0) {
++                                w_buf[base + k] *= renorm;
++                            }
++                        }
++                    }
++                }
++            }
++            if (w_dirty) {
++                plan_ptr = plan_ids.data();
++                if (w_host != nullptr) {
++                    std::memcpy(w_host, w_buf.data(), w_bytes);
++                } else {
++                    ggml_backend_tensor_set_async(backend, l.weights_tensor, w_buf.data(), 0, w_bytes);
++                }
++            }
++        }
++
+         size_t n_hit = 0;
+         const int64_t t_plan0 = ggml_time_us();
+-        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
++        if (!g.lru.plan(il, plan_ptr, ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
++        if (!skipped_experts.empty() && fills.empty()) {
++            stats_skip_zero_layers++;
++        }
+         prof.t_plan += ggml_time_us() - t_plan0;
+         if (has_cpu) {
+             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+@@ -2373,12 +2578,18 @@ struct llama_moe_cache::impl {
+                 for (const auto & f : fills) {
+                     dm[f.expert] = -1; // miss -> skip in Split A, compute in Split B after APR finishes
+                 }
++                for (int32_t e : skipped_experts) {
++                    dm[e] = -1; // tail-cold skipped -> early-exit in shader
++                }
+             } else {
+                 std::vector<int32_t> tmp(l.slot_map->ne[1]);
+                 std::memcpy(tmp.data(), l.slot_map->data, ggml_nbytes(l.slot_map));
+                 for (const auto & f : fills) {
+                     tmp[f.expert] = -1;
+                 }
++                for (int32_t e : skipped_experts) {
++                    tmp[e] = -1;
++                }
+                 ggml_backend_tensor_set_async(backend, dst, tmp.data(), 0, ggml_nbytes(dst));
+             }
+             prof.t_map += ggml_time_us() - t_map0;
+@@ -2432,6 +2643,19 @@ struct llama_moe_cache::impl {
+         void * dst_host = devices[g.id].direct_vram ? ggml_backend_tensor_host_ptr(dst) : nullptr;
+         if (dst_host != nullptr) {
+             std::memcpy(dst_host, l.slot_map->data, ggml_nbytes(l.slot_map));
++            if (!skipped_experts.empty()) {
++                int32_t * dm = (int32_t *) dst_host;
++                for (int32_t e : skipped_experts) {
++                    dm[e] = -1;
++                }
++            }
++        } else if (!skipped_experts.empty()) {
++            std::vector<int32_t> tmp(l.slot_map->ne[1]);
++            std::memcpy(tmp.data(), l.slot_map->data, ggml_nbytes(l.slot_map));
++            for (int32_t e : skipped_experts) {
++                tmp[e] = -1;
++            }
++            ggml_backend_tensor_set_async(backend, dst, tmp.data(), 0, ggml_nbytes(dst));
+         } else {
+             ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+         }
+@@ -2573,6 +2797,11 @@ struct llama_moe_cache::impl {
+                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+         };
+         log("ubatch <= 8", stats_small);
++        if (stats_skipped_exp > 0 || cache_bias > 0.0f) {
++            LLAMA_LOG_INFO("llama_moe_cache: %s routing opt (0053): bias=%.3f, skip_thr=%.3f, skipped_exp=%llu, zero_miss_by_skip=%llu\n",
++                is_mtp_cache ? "MTP" : "main", cache_bias, skip_weight,
++                (unsigned long long) stats_skipped_exp, (unsigned long long) stats_skip_zero_layers);
++        }
+         log("ubatch  > 8", stats_large);
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+@@ -2671,6 +2900,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     if (use_overlap) {
+         slot_map = pimpl->layers[il].slot_map_hit;
+     }
++    pimpl->layers[il].weights_tensor = (!layer.weight_before_ffn && layer.weights != nullptr &&
++                                        layer.weights->type == GGML_TYPE_F32 && ggml_is_contiguous(layer.weights))
++                                       ? layer.weights : nullptr;
+     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+         if (w == nullptr) {
+             continue;
+@@ -2785,6 +3017,23 @@ bool llama_moe_cache::overlap_enabled() const {
+     return pimpl->apr_overlap_gpu;
+ }
+ 
++ggml_tensor * llama_moe_cache::get_bias_tensor(int32_t il, int64_t n_tokens) const {
++    if (pimpl->cache_bias <= 0.0f || n_tokens > pimpl->opt_max_tok) {
++        return nullptr;
++    }
++    if (il < 0 || (size_t) il >= pimpl->layers.size()) {
++        return nullptr;
++    }
++    const auto & l = pimpl->layers[il];
++    if (l.ig < 0 || l.bias_map == nullptr || l.bias_host_ptr == nullptr) {
++        return nullptr;
++    }
++    if (!pimpl->devices[pimpl->groups[l.ig].id].direct_vram) {
++        return nullptr;
++    }
++    return l.bias_map;
++}
++
+ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+     return pimpl->copy(backend, src, dst, graph);
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 71fb999..94c5778 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -19,6 +19,7 @@ struct llama_moe_cache_layer {
+     ggml_tensor * gate_up_exps;
+     bool          weight_before_ffn; // the router weights scale the expert input
+     bool          allow_overlap = false; // true when build_moe_ffn supports 2-phase hit/miss APR overlap
++    ggml_tensor * weights       = nullptr; // normalized routing weights [1, n_expert_used, n_tokens] for tail-cold skip + renorm
+ };
+ 
+ // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
+@@ -70,6 +71,9 @@ public:
+     void set_shadow_logits_2(int32_t il, ggml_tensor * shadow_logits_2) const;
+     bool overlap_enabled() const;
+ 
++    // per-layer VRAM residency bias tensor [n_expert] when PS5LM_MOE_CACHE_BIAS > 0 and n_tokens <= opt_max_tokens
++    ggml_tensor * get_bias_tensor(int32_t il, int64_t n_tokens) const;
++
+     // ggml_backend_sched copy callback, returns false if src is not a slot map
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+ 
