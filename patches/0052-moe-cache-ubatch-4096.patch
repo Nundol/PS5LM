@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000052 Mon Sep 17 00:00:00 2001
+From: Nundol <nundol@local>
+Date: Sun, 13 Dec 2026 01:35:00 +0900
+Subject: [PATCH] moe-cache: raise max_batch ubatch cap from 512 to 4096
+
+Allows user-configured -ub up to 4096 with --moe-stream so APR prefill
+can amortize cold-expert scans across larger microbatches when VRAM allows.
+Also avoids falsely capping max_stream_ubatch() when a layer's full expert
+count already fits in g.n_slots.
+---
+ src/llama-moe-cache.cpp | 4 +++-
+ src/llama-moe-cache.h   | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 8a6e8c3..9b7f9d4 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1499,7 +1499,9 @@ struct llama_moe_cache::impl {
+                 continue;
+             }
+             any_streamed = true;
+-            res = std::min<int64_t>(res, g.n_slots / n_expert_used);
++            if (g.n_slots < g.ref[0]->ne[2]) {
++                res = std::min<int64_t>(res, g.n_slots / n_expert_used);
++            }
+         }
+         return any_streamed ? res : max_batch;
+     }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 7dce7d618..a1b2c3d4e 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -39,7 +39,7 @@ using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggm
+ class llama_moe_cache {
+ public:
+     // larger ubatches do not read the cache
+-    static constexpr int64_t max_batch = 512;
++    static constexpr int64_t max_batch = 4096;
+ 
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+-- 
+2.43.0
