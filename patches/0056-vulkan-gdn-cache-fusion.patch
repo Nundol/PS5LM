@@ -1,0 +1,369 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index ff9b22e..a5811ab 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -137,7 +137,7 @@ void ggml_vk_rwkv_wkv6(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
+ void ggml_vk_rwkv_wkv7(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
++void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_opt_step_adamw(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 7a48c08..47b4dbc 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -794,8 +794,11 @@ struct vk_op_gated_delta_net_push_constants {
+     uint32_t neq1, rq3;
+     float scale;
+     uint32_t K;
++    uint32_t state_slot_stride;
+ };
+ 
++static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
++
+ struct vk_op_ssm_scan_push_constants {
+     uint32_t nb02, nb03, nb12, nb13;
+     uint32_t nb21, nb22, nb31;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 0d8da89..a2d002e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -608,6 +608,15 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_noscale_
+     { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// Direct write of GATED_DELTA_NET state / rollback snapshots into recurrent cache (eliminates trailing CPY)
++static constexpr std::initializer_list<ggml_op> gdn_cache_pattern { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
++
++static constexpr std::initializer_list<std::array<int, 3>> gdn_cache_edges {
++    { 1, 0, 0 }, // src_view->src[0] == gdn
++    { 3, 0, 1 }, // cpy->src[0]      == src_view
++    { 3, 1, 2 }, // cpy->src[1]      == dst_view
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+@@ -1409,6 +1418,7 @@ struct ggml_backend_vk_context {
+     // QSA indexer gather+add+top_k fused into one radix-select
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
++    bool fused_gdn_cache {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+     // for GGML_VK_PERF_LOGGER
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d4bc544..842b40d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4408,7 +4408,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+             for (uint32_t kda = 0; kda < 2; kda++) {
+                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
+-                    gdn_names[si][kda], gdn_len, gdn_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
++                    gdn_names[si][kda], gdn_len, gdn_data, "main", 8, sizeof(vk_op_gated_delta_net_push_constants),
+                     wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+             }
+         }
+@@ -11603,7 +11603,22 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+         pc, {n_tiles_kv, n_tiles_t, n_streams});
+ }
+ 
+-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++static bool ggml_vk_gdn_use_cm(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    const ggml_tensor * src_v = dst->src[2];
++    const ggml_tensor * src_g = dst->src[3];
++    const uint32_t S_v      = (uint32_t)src_v->ne[0];
++    const uint32_t n_tokens = (uint32_t)src_v->ne[2];
++    const uint32_t K        = (uint32_t)ggml_get_op_params_i32(dst, 0);
++    // RDNA3: the scan is faster below ~4k tokens
++    const uint32_t cm_min_tokens = ctx->device->architecture == AMD_RDNA3 ? 4096u : 64u;
++    return (ctx->device->pipeline_gated_delta_net_cm != nullptr ||
++            ctx->device->pipeline_gated_delta_net_cm_v32 != nullptr ||
++            ctx->device->pipeline_gated_delta_net_cm_v128 != nullptr) &&
++        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens;
++}
++
++void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
++    ggml_tensor * dst = cgraph->nodes[node_idx];
+     const ggml_tensor * src_q     = dst->src[0];
+     const ggml_tensor * src_k     = dst->src[1];
+     const ggml_tensor * src_v     = dst->src[2];
+@@ -11621,13 +11636,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+ 
+     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
+ 
+-    const ggml_tensor * src_g = dst->src[3];
+-    // RDNA3: the scan is faster below ~4k tokens
+-    const uint32_t cm_min_tokens = ctx->device->architecture == AMD_RDNA3 ? 4096u : 64u;
+-    const bool use_cm = (ctx->device->pipeline_gated_delta_net_cm != nullptr ||
+-                         ctx->device->pipeline_gated_delta_net_cm_v32 != nullptr ||
+-                         ctx->device->pipeline_gated_delta_net_cm_v128 != nullptr) &&
+-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens;
++    const bool use_cm = ggml_vk_gdn_use_cm(ctx, dst);
+ 
+     const bool use_cm2 = use_cm && ctx->device->coopmat2;
+     const bool have_v64 = ctx->device->pipeline_gated_delta_net_cm != nullptr;
+@@ -11696,16 +11705,30 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     const uint32_t neq1 = (uint32_t)src_q->ne[1];
+     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
+ 
++    vk_subbuffer state_out_buf = dst_buf;
++    uint32_t state_out_off = s_off;
++    uint32_t state_slot_stride = S_v * S_v * H * n_seqs;
++    if (ctx->fused_gdn_cache) {
++        GGML_ASSERT(!use_cm && !use_v128);
++        GGML_ASSERT(ctx->num_additional_fused_ops == 3);
++        const ggml_tensor * cpy = cgraph->nodes[node_idx + 3];
++        const ggml_tensor * dst_cache = cpy->src[1];
++        state_out_buf = ggml_vk_tensor_subbuffer(ctx, dst_cache);
++        state_out_off = 0u;
++        state_slot_stride = (K > 1u) ? (uint32_t)(dst_cache->nb[2] / sizeof(float)) : 0u;
++    }
++
+     const float scale = 1.0f / sqrtf((float)S_v);
+     const vk_op_gated_delta_net_push_constants pc = {
+-        H, n_tokens, n_seqs, s_off,
++        H, n_tokens, n_seqs, state_out_off,
+         sq1, sq2, sq3,
+         sk1, sk2, sk3,
+         sv1, sv2, sv3,
+         sb1, sb2, sb3,
+         neq1, rq3,
+         scale,
+-        K
++        K,
++        state_slot_stride
+     };
+ 
+     if (use_v128) {
+@@ -11713,10 +11736,14 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, mirror_buf},
+             pc, std::array<uint32_t, 3>{ S_v / cm_V, n_seqs, H });
+         ctx->prealloc_x_need_sync = true;
+-    } else {
++    } else if (use_cm) {
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
+-            pc, use_cm ? std::array<uint32_t, 3>{ S_v / cm_V, n_seqs, H } : std::array<uint32_t, 3>{ H, n_seqs, S_v });
++            pc, std::array<uint32_t, 3>{ S_v / cm_V, n_seqs, H });
++    } else {
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, state_out_buf},
++            pc, std::array<uint32_t, 3>{ H, n_seqs, S_v });
+     }
+ }
+ 
+@@ -14294,7 +14321,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         break;
+ 
+     case GGML_OP_GATED_DELTA_NET:
+-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
++        ggml_vk_gated_delta_net(ctx, compute_ctx, cgraph, node_idx);
+ 
+         break;
+ 
+@@ -15245,6 +15272,61 @@ static bool ggml_vk_can_fuse_hc_post_gate_noscale(const struct ggml_cgraph * cgr
+            ggml_are_same_shape(sigmoid->src[0], scale_out);
+ }
+ 
++static bool ggml_vk_can_fuse_gdn_cache(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    static const bool disable_gdn_cache = getenv("GGML_VK_DISABLE_GDN_CACHE_FUSION") != nullptr;
++    if (disable_gdn_cache) {
++        return false;
++    }
++
++    const ggml_tensor * gdn      = cgraph->nodes[node_idx + 0];
++    const ggml_tensor * src_view = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * dst_view = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * cpy      = cgraph->nodes[node_idx + 3];
++
++    if (gdn->type != GGML_TYPE_F32 || src_view->type != GGML_TYPE_F32 ||
++        dst_view->type != GGML_TYPE_F32 || cpy->type != GGML_TYPE_F32) {
++        return false;
++    }
++    // The fused kernel skips writing the snapshot tail into gdn's own buffer.
++    if ((gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++    if (ggml_vk_gdn_use_cm(ctx, gdn)) {
++        return false;
++    }
++    if (sizeof(vk_op_gated_delta_net_push_constants) > ctx->device->properties.limits.maxPushConstantsSize) {
++        return false;
++    }
++
++    const int64_t S_v       = gdn->src[2]->ne[0];
++    const int64_t H         = gdn->src[2]->ne[1];
++    const int64_t n_tokens  = gdn->src[2]->ne[2];
++    const int64_t n_seqs    = gdn->src[2]->ne[3];
++    const int64_t K         = ggml_get_op_params_i32(gdn, 0);
++    const size_t  tail_off  = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
++    const int64_t D         = S_v * S_v * H;
++    const int64_t n_written = std::min<int64_t>(n_tokens, K);
++
++    if (src_view->view_src != gdn || src_view->view_offs != tail_off ||
++        !ggml_is_contiguous(src_view) || ggml_nelements(src_view) != D * n_seqs * n_written) {
++        return false;
++    }
++    if (dst_view->ne[0] != D || dst_view->ne[1] != n_seqs ||
++        dst_view->ne[2] != n_written || dst_view->ne[3] != 1) {
++        return false;
++    }
++    if (dst_view->nb[0] != sizeof(float) || dst_view->nb[1] != (size_t)D * sizeof(float)) {
++        return false;
++    }
++    if (n_written > 1 && (dst_view->nb[2] % sizeof(float)) != 0) {
++        return false;
++    }
++    if (dst_view->buffer == nullptr || get_misalign_bytes(ctx, dst_view) != 0) {
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
+@@ -16135,6 +16217,7 @@ static bool ggml_vk_record_graph_nodes(ggml_backend_vk_context * ctx, ggml_cgrap
+         ctx->fused_topk_moe_scale = false;
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
++        ctx->fused_gdn_cache = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         const uint64_t _fus_t0 = (!prerecord_only && g_vk_cpu_prof.enabled) ? vk_rdtsc() : 0;
+@@ -16363,6 +16446,18 @@ static bool ggml_vk_record_graph_nodes(ggml_backend_vk_context * ctx, ggml_cgrap
+                     }
+                     break;
+                 }
++                case GGML_OP_GATED_DELTA_NET: {
++                    if (ggml_can_fuse_subgraph(cgraph, i, gdn_cache_pattern, { i, i + 3 }) &&
++                        ggml_check_edges(cgraph, i, gdn_cache_edges) &&
++                        ggml_vk_can_fuse_gdn_cache(ctx, cgraph, i)) {
++                        ctx->num_additional_fused_ops = gdn_cache_pattern.size() - 1;
++                        ctx->fused_ops_write_mask |= 1 << 0;
++                        ctx->fused_gdn_cache = true;
++                        fusion_string = "GDN_CACHE";
++                        std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++                    }
++                    break;
++                }
+                 default:
+                     break;
+             }
+@@ -16423,6 +16518,7 @@ static bool ggml_vk_record_graph_nodes(ggml_backend_vk_context * ctx, ggml_cgrap
+                 ctx->fused_topk_moe_scale = false;
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
++                ctx->fused_gdn_cache = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -16936,6 +17032,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_gate_noscale_pattern);
+             continue;
+         }
++        if (match_pattern(gdn_cache_pattern, first_unused)) {
++            add_pattern_alloc_deps(gdn_cache_pattern, first_unused + (int) gdn_cache_pattern.size() - 1);
++            keep_pattern(gdn_cache_pattern);
++            continue;
++        }
+ 
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+@@ -16978,7 +17079,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+                 match_pattern(hc_post_gate_pattern, j) ||
+-                match_pattern(hc_post_gate_noscale_pattern, j)) {
++                match_pattern(hc_post_gate_noscale_pattern, j) ||
++                match_pattern(gdn_cache_pattern, j)) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index ad2ced7..d7f96f3 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -42,15 +42,17 @@ layout(push_constant) uniform Parameters {
+     uint neq1, rq3;
+     float scale;
+     uint K;
++    uint state_slot_stride;
+ };
+ 
+-layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
+-layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
+-layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
+-layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
+-layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
+-layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
+-layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
++layout(binding = 0) readonly  buffer QBuf        { FLOAT_TYPE data_q[];         };
++layout(binding = 1) readonly  buffer KBuf        { FLOAT_TYPE data_k[];         };
++layout(binding = 2) readonly  buffer VBuf        { FLOAT_TYPE data_v[];         };
++layout(binding = 3) readonly  buffer GBuf        { FLOAT_TYPE data_g[];         };
++layout(binding = 4) readonly  buffer BetaBuf     { FLOAT_TYPE data_beta[];      };
++layout(binding = 5) readonly  buffer StateBuf    { FLOAT_TYPE data_state[];     };
++layout(binding = 6)           buffer DstBuf      { FLOAT_TYPE data_dst[];       };
++layout(binding = 7) writeonly buffer StateOutBuf { FLOAT_TYPE data_state_out[]; };
+ 
+ #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
+ shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+@@ -116,7 +118,6 @@ void main() {
+     const uint state_in_base       = (seq_id * H + head_id) * state_size;
+     // output state layout per slot: same per-(seq,head) offset as the single-slot case.
+     const uint state_out_base      = (seq_id * H + head_id) * state_size;
+-    const uint state_size_per_snap = state_size * H * n_seqs;
+ 
+     FLOAT_TYPE s_shard[ROWS_PER_LANE];
+     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+@@ -183,9 +184,9 @@ void main() {
+         if (K > 1u) {
+             const int target_slot = int(n_tokens) - 1 - int(t);
+             if (target_slot >= 0 && target_slot < int(K)) {
+-                const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
++                const uint slot_base = s_off + uint(target_slot) * state_slot_stride + state_out_base;
+                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                    data_state_out[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                 }
+             }
+         }
+@@ -193,7 +194,7 @@ void main() {
+ 
+     if (K == 1u) {
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            data_state_out[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp
+index c5b4e40..72c0411 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp
+@@ -54,6 +54,7 @@ layout(push_constant) uniform Parameters {
+     uint neq1, rq3;
+     float scale;
+     uint K;
++    uint state_slot_stride;
+ } p;
+ 
+ layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp
+index 270ef35..5f8fc1f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp
+@@ -41,6 +41,7 @@ layout(push_constant) uniform Parameters {
+     uint neq1, rq3;
+     float scale;
+     uint K;
++    uint state_slot_stride;
+ } p;
+ 
+ layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
