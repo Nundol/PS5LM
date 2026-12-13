@@ -1,34 +1,39 @@
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index e14e51e..e83d313 100644
+index e14e51e..b6ddb6e 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -99,6 +99,10 @@ extern "C" {
+@@ -99,6 +99,15 @@ extern "C" {
      // (optional) register a small tensor for split-end host-cached readback (returns false if unsupported)
      GGML_API bool ggml_backend_graph_register_readback(ggml_backend_t backend, const struct ggml_tensor * src, uint32_t slot, void ** out_ptr);
      GGML_API void ggml_backend_graph_clear_readbacks(ggml_backend_t backend);
 +    // (optional) arm/disarm GPU zero-sync miss log buffer (returns host-visible uint32_t* layout: [0]=count, [1]=min_row, [2]=overflow, [4..]=packed entries)
 +    GGML_API bool ggml_backend_graph_set_zs_miss_log(ggml_backend_t backend, uint32_t strict_ranks, uint32_t ** out_ptr);
-+    // (optional) configure per-seq 4-bit-packed GDN cache write planes (0xFFFFFFFF disables ping-pong)
-+    GGML_API bool ggml_backend_graph_set_gdn_planes(ggml_backend_t backend, uint32_t plane_p0, uint32_t plane_p1);
++    // (optional) GPU-side device-local snapshot/restore of tensor byte regions for lossless zero-sync rollback
++    struct ggml_zs_snap_region {
++        const struct ggml_tensor * tensor;
++        size_t offset;
++        size_t size;
++    };
++    GGML_API bool ggml_backend_graph_zs_snapshot(ggml_backend_t backend, const struct ggml_zs_snap_region * regions, size_t n_regions, bool restore);
      GGML_API void ggml_backend_tensor_get   (const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
      GGML_API void ggml_backend_tensor_set_2d(      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
      GGML_API void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index b3ce3f7..fcd7fac 100644
+index b3ce3f7..68852c6 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
 @@ -172,6 +172,9 @@ extern "C" {
          // (optional) register/clear small tensors for split-end host-cached readback
          bool                      (*graph_register_readback)(ggml_backend_t backend, const struct ggml_tensor * src, uint32_t slot, void ** out_ptr);
          void                      (*graph_clear_readbacks)   (ggml_backend_t backend);
-+        // (optional) arm/disarm GPU zero-sync miss log and per-seq GDN cache ping-pong write planes
++        // (optional) arm/disarm GPU zero-sync miss log and GPU-side recurrent snapshot/restore
 +        bool                      (*graph_set_zs_miss_log)   (ggml_backend_t backend, uint32_t strict_ranks, uint32_t ** out_ptr);
-+        bool                      (*graph_set_gdn_planes)    (ggml_backend_t backend, uint32_t plane_p0, uint32_t plane_p1);
++        bool                      (*graph_zs_snapshot)       (ggml_backend_t backend, const struct ggml_zs_snap_region * regions, size_t n_regions, bool restore);
      };
  
      struct ggml_backend {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index a963109..8e01633 100644
+index a963109..667bc11 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -558,6 +558,23 @@ void ggml_backend_graph_clear_readbacks(ggml_backend_t backend) {
@@ -45,9 +50,9 @@ index a963109..8e01633 100644
 +    return false;
 +}
 +
-+bool ggml_backend_graph_set_gdn_planes(ggml_backend_t backend, uint32_t plane_p0, uint32_t plane_p1) {
-+    if (backend && backend->iface.graph_set_gdn_planes) {
-+        return backend->iface.graph_set_gdn_planes(backend, plane_p0, plane_p1);
++bool ggml_backend_graph_zs_snapshot(ggml_backend_t backend, const struct ggml_zs_snap_region * regions, size_t n_regions, bool restore) {
++    if (backend && backend->iface.graph_zs_snapshot) {
++        return backend->iface.graph_zs_snapshot(backend, regions, n_regions, restore);
 +    }
 +    return false;
 +}
@@ -56,7 +61,7 @@ index a963109..8e01633 100644
      GGML_ASSERT(tensor);
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
-index 47b4dbc..9a3c41a 100644
+index 47b4dbc..a852fdb 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
 @@ -536,6 +536,8 @@ struct vk_op_topk_moe_push_constants {
@@ -68,36 +73,32 @@ index 47b4dbc..9a3c41a 100644
  };
  
  struct vk_op_add_id_push_constants {
-@@ -795,6 +797,8 @@ struct vk_op_gated_delta_net_push_constants {
-     float scale;
-     uint32_t K;
-     uint32_t state_slot_stride;
-+    uint32_t plane_p0;
-+    uint32_t plane_p1;
- };
- 
- static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index a2d002e..66462b5 100644
+index a2d002e..3dcea73 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -1457,6 +1457,14 @@ struct ggml_backend_vk_context {
+@@ -1457,6 +1457,19 @@ struct ggml_backend_vk_context {
      static constexpr size_t READBACK_BUF_BYTES = 65536;
      vk_buffer readback_buf;
      std::unordered_map<const ggml_tensor *, std::vector<vk_readback_entry>> readback_slots;
 +
-+    // 0056b: lossless GPU zero-sync miss log + 3-plane GDN ping-pong write planes
++    // 0056c: lossless GPU zero-sync miss log + async GPU recurrent-state snapshot/restore
 +    static constexpr size_t ZS_MISS_BUF_BYTES = 4096;
-+    vk_buffer zs_miss_buf;
-+    uint32_t  zs_strict_ranks = 0;
-+    bool      zs_miss_touched = false;
-+    uint32_t  gdn_plane_p0    = 0xFFFFFFFFu;
-+    uint32_t  gdn_plane_p1    = 0xFFFFFFFFu;
++    vk_buffer         zs_miss_buf;
++    uint32_t          zs_strict_ranks       = 0;
++    bool              zs_miss_touched       = false;
++    vk_buffer         zs_snap_buf;
++    size_t            zs_snap_buf_size      = 0;
++    vk::CommandPool   zs_snap_cmd_pool;
++    vk::CommandBuffer zs_snap_cmd;
++    vk::Fence         zs_snap_fence;
++    bool              zs_snap_fence_pending = false;
++    bool              zs_snap_oom           = false;
  };
  
  struct ggml_backend_vk_buffer_context {
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 842b40d..649ad8e 100644
+index 842b40d..2d57d23 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4699,7 +4699,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -118,44 +119,7 @@ index 842b40d..649ad8e 100644
      }
  
      // Drop compile_mutex so other threads can walk while we compile.
-@@ -11708,6 +11708,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
-     vk_subbuffer state_out_buf = dst_buf;
-     uint32_t state_out_off = s_off;
-     uint32_t state_slot_stride = S_v * S_v * H * n_seqs;
-+    uint32_t plane_p0 = 0xFFFFFFFFu;
-+    uint32_t plane_p1 = 0xFFFFFFFFu;
-     if (ctx->fused_gdn_cache) {
-         GGML_ASSERT(!use_cm && !use_v128);
-         GGML_ASSERT(ctx->num_additional_fused_ops == 3);
-@@ -11716,6 +11718,16 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
-         state_out_buf = ggml_vk_tensor_subbuffer(ctx, dst_cache);
-         state_out_off = 0u;
-         state_slot_stride = (K > 1u) ? (uint32_t)(dst_cache->nb[2] / sizeof(float)) : 0u;
-+        if (ctx->gdn_plane_p0 != 0xFFFFFFFFu && K > 1u && n_tokens <= 2u && n_seqs <= 8u) {
-+            plane_p0 = ctx->gdn_plane_p0;
-+            plane_p1 = ctx->gdn_plane_p1;
-+            if (dst_cache->view_src != nullptr) {
-+                const size_t base_bytes = ggml_nbytes(dst_cache->view_src);
-+                if (dst_cache->view_offs <= base_bytes) {
-+                    state_out_buf.size = base_bytes - dst_cache->view_offs;
-+                }
-+            }
-+        }
-     }
- 
-     const float scale = 1.0f / sqrtf((float)S_v);
-@@ -11728,7 +11740,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
-         neq1, rq3,
-         scale,
-         K,
--        state_slot_stride
-+        state_slot_stride,
-+        plane_p0,
-+        plane_p1
-     };
- 
-     if (use_v128) {
-@@ -12682,6 +12696,17 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+@@ -12682,6 +12682,17 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
          pc.output_bias = 0.0f;
      }
  
@@ -173,7 +137,7 @@ index 842b40d..649ad8e 100644
      GGML_ASSERT(n_expert_used <= n_experts);
  
      const uint32_t rows_per_block = 4;
-@@ -12689,7 +12714,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+@@ -12689,7 +12700,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
          ? std::array<uint32_t, 3>{ (uint32_t) n_rows, 1, 1 }
          : std::array<uint32_t, 3>{ CEIL_DIV(n_rows, rows_per_block), 1, 1 };
  
@@ -182,7 +146,7 @@ index 842b40d..649ad8e 100644
  }
  
  void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx, bool backprop) {
-@@ -13712,7 +13737,21 @@ static bool ggml_vk_readback_slot_layout(uint32_t slot, size_t & offset, size_t
+@@ -13712,7 +13723,21 @@ static bool ggml_vk_readback_slot_layout(uint32_t slot, size_t & offset, size_t
  }
  
  static void ggml_vk_emit_split_readbacks(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_beg, int node_end, vk_context & subctx) {
@@ -205,15 +169,30 @@ index 842b40d..649ad8e 100644
          return;
      }
      const int beg = std::max(0, node_beg);
-@@ -14494,6 +14533,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+@@ -14494,6 +14519,22 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
      ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
      ggml_vk_destroy_buffer(ctx->sync_staging);
      ggml_vk_destroy_buffer(ctx->readback_buf);
 +    ggml_vk_destroy_buffer(ctx->zs_miss_buf);
++    if (ctx->zs_snap_fence_pending && ctx->zs_snap_fence) {
++        VK_CHECK(ctx->device->device.waitForFences({ ctx->zs_snap_fence }, true, UINT64_MAX), "zs_snap_fence cleanup", ctx->device);
++        ctx->zs_snap_fence_pending = false;
++    }
++    if (ctx->zs_snap_fence) {
++        ctx->device->device.destroyFence(ctx->zs_snap_fence);
++        ctx->zs_snap_fence = nullptr;
++    }
++    if (ctx->zs_snap_cmd_pool) {
++        ctx->device->device.destroyCommandPool(ctx->zs_snap_cmd_pool);
++        ctx->zs_snap_cmd_pool = nullptr;
++        ctx->zs_snap_cmd = nullptr;
++    }
++    ggml_vk_destroy_buffer(ctx->zs_snap_buf);
++    ctx->zs_snap_buf_size = 0;
  
      ctx->prealloc_y_last_pipeline_used = nullptr;
      ctx->prealloc_y_last_tensor_used = nullptr;
-@@ -16674,6 +16714,71 @@ static void ggml_backend_vk_graph_clear_readbacks(ggml_backend_t backend) {
+@@ -16674,6 +16715,176 @@ static void ggml_backend_vk_graph_clear_readbacks(ggml_backend_t backend) {
      ctx->readback_slots.clear();
  }
  
@@ -261,91 +240,144 @@ index 842b40d..649ad8e 100644
 +    return true;
 +}
 +
-+static bool ggml_backend_vk_graph_set_gdn_planes(ggml_backend_t backend, uint32_t plane_p0, uint32_t plane_p1) {
++static bool ggml_backend_vk_graph_zs_snapshot(ggml_backend_t backend, const struct ggml_zs_snap_region * regions, size_t n_regions, bool restore) {
 +    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-+    if (!ctx) {
++    if (!ctx || !regions || n_regions == 0 || ctx->zs_snap_oom) {
 +        return false;
 +    }
-+    static const bool disable_gdn_cache = getenv("GGML_VK_DISABLE_GDN_CACHE_FUSION") != nullptr;
-+    if (disable_gdn_cache) {
-+        ctx->gdn_plane_p0 = 0xFFFFFFFFu;
-+        ctx->gdn_plane_p1 = 0xFFFFFFFFu;
-+        return false;
-+    }
-+    if (ctx->gdn_plane_p0 != plane_p0 || ctx->gdn_plane_p1 != plane_p1) {
-+        if (ctx->prerec_cgraph != nullptr) {
-+            ggml_vk_discard_prerec(ctx);
++
++    size_t total_bytes = 0;
++    for (size_t i = 0; i < n_regions; ++i) {
++        const ggml_tensor * t = regions[i].tensor;
++        if (!t || !t->buffer || !ggml_backend_buffer_is_vk(t->buffer) || regions[i].size == 0) {
++            return false;
 +        }
-+        ctx->gdn_plane_p0 = plane_p0;
-+        ctx->gdn_plane_p1 = plane_p1;
++        auto * buf_ctx = (ggml_backend_vk_buffer_context *)t->buffer->context;
++        if (!buf_ctx || !buf_ctx->dev_buffer || buf_ctx->dev_buffer->device != ctx->device) {
++            return false;
++        }
++        if (regions[i].offset > ggml_nbytes(t) || regions[i].size > ggml_nbytes(t) - regions[i].offset) {
++            return false;
++        }
++        total_bytes += regions[i].size;
 +    }
++    if (total_bytes == 0) {
++        return false;
++    }
++
++    if (ctx->zs_snap_fence_pending && ctx->zs_snap_fence) {
++        VK_CHECK(ctx->device->device.waitForFences({ ctx->zs_snap_fence }, true, UINT64_MAX), "zs_snap_fence", ctx->device);
++        ctx->device->device.resetFences({ ctx->zs_snap_fence });
++        ctx->zs_snap_fence_pending = false;
++    }
++
++    if (!ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired() || ctx->submit_pending) {
++        ggml_vk_synchronize(ctx);
++    }
++
++    if (ctx->zs_snap_buf == nullptr || ctx->zs_snap_buf_size < total_bytes) {
++        if (restore) {
++            return false;
++        }
++        ggml_vk_destroy_buffer(ctx->zs_snap_buf);
++        ctx->zs_snap_buf_size = 0;
++        try {
++            ctx->zs_snap_buf = ggml_vk_create_buffer_check(
++                ctx->device,
++                total_bytes,
++                vk::MemoryPropertyFlagBits::eDeviceLocal);
++        } catch (const std::exception &) {
++            ctx->zs_snap_buf = nullptr;
++            ctx->zs_snap_oom = true;
++            GGML_LOG_WARN("ggml_vulkan: zs_snapshot alloc %.2f MiB failed (OOM) — falling back to sync APR\n",
++                (double)total_bytes / (1024.0 * 1024.0));
++            return false;
++        }
++        if (!ctx->zs_snap_buf) {
++            ctx->zs_snap_oom = true;
++            return false;
++        }
++        ctx->zs_snap_buf_size = total_bytes;
++    }
++
++    if (!ctx->zs_snap_fence) {
++        ctx->zs_snap_fence = ctx->device->device.createFence({});
++    }
++    if (!ctx->zs_snap_cmd_pool) {
++        vk::CommandPoolCreateInfo pool_info(
++            vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
++            ctx->device->compute_queue->queue_family_index);
++        ctx->zs_snap_cmd_pool = ctx->device->device.createCommandPool(pool_info);
++        vk::CommandBufferAllocateInfo alloc_info(
++            ctx->zs_snap_cmd_pool,
++            vk::CommandBufferLevel::ePrimary,
++            1);
++        ctx->zs_snap_cmd = ctx->device->device.allocateCommandBuffers(alloc_info).front();
++    }
++
++    vk::CommandBuffer cmd = ctx->zs_snap_cmd;
++    cmd.reset({});
++    cmd.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
++
++    cmd.pipelineBarrier(
++        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
++        vk::PipelineStageFlagBits::eTransfer,
++        {},
++        { { { vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite },
++            { vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite } } },
++        {},
++        {});
++
++    size_t snap_off = 0;
++    for (size_t i = 0; i < n_regions; ++i) {
++        const ggml_tensor * t = regions[i].tensor;
++        auto * buf_ctx = (ggml_backend_vk_buffer_context *)t->buffer->context;
++        const vk::DeviceSize tensor_off = (vk::DeviceSize)(vk_tensor_offset(t) + t->view_offs + regions[i].offset);
++        const vk::DeviceSize sz = (vk::DeviceSize)regions[i].size;
++        if (!restore) {
++            cmd.copyBuffer(buf_ctx->dev_buffer->buffer, ctx->zs_snap_buf->buffer, { vk::BufferCopy(tensor_off, snap_off, sz) });
++        } else {
++            cmd.copyBuffer(ctx->zs_snap_buf->buffer, buf_ctx->dev_buffer->buffer, { vk::BufferCopy(snap_off, tensor_off, sz) });
++        }
++        snap_off += regions[i].size;
++    }
++
++    cmd.pipelineBarrier(
++        vk::PipelineStageFlagBits::eTransfer,
++        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
++        {},
++        { { { vk::AccessFlagBits::eTransferWrite },
++            { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead } } },
++        {},
++        {});
++
++    cmd.end();
++
++    vk::SubmitInfo si(0, nullptr, nullptr, 1, &cmd, 0, nullptr);
++    ctx->device->compute_queue->handle->submit({ si }, ctx->zs_snap_fence);
++    ctx->zs_snap_fence_pending = true;
++
++    if (ctx->device->serialize_submissions) {
++        VK_CHECK(ctx->device->device.waitForFences({ ctx->zs_snap_fence }, true, UINT64_MAX), "zs_snap_fence serialize", ctx->device);
++        ctx->device->device.resetFences({ ctx->zs_snap_fence });
++        ctx->zs_snap_fence_pending = false;
++    }
++
 +    return true;
 +}
 +
  static void ggml_backend_vk_graph_prerecord(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
      if (!ctx->prerec_enabled || !ctx->alt_bank_initialized ||
-@@ -17363,6 +17468,8 @@ static ggml_backend_i ggml_backend_vk_interface = {
+@@ -17363,6 +17574,8 @@ static ggml_backend_i ggml_backend_vk_interface = {
      /* .graph_skip_next_prefix  = */ ggml_backend_vk_graph_skip_next_prefix,
      /* .graph_register_readback = */ ggml_backend_vk_graph_register_readback,
      /* .graph_clear_readbacks   = */ ggml_backend_vk_graph_clear_readbacks,
 +    /* .graph_set_zs_miss_log   = */ ggml_backend_vk_graph_set_zs_miss_log,
-+    /* .graph_set_gdn_planes    = */ ggml_backend_vk_graph_set_gdn_planes,
++    /* .graph_zs_snapshot       = */ ggml_backend_vk_graph_zs_snapshot,
  };
  
  static ggml_guid_t ggml_backend_vk_guid() {
-diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
-index d7f96f3..496267b 100644
---- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
-@@ -43,6 +43,8 @@ layout(push_constant) uniform Parameters {
-     float scale;
-     uint K;
-     uint state_slot_stride;
-+    uint plane_p0;
-+    uint plane_p1;
- };
- 
- layout(binding = 0) readonly  buffer QBuf        { FLOAT_TYPE data_q[];         };
-@@ -184,7 +186,11 @@ void main() {
-         if (K > 1u) {
-             const int target_slot = int(n_tokens) - 1 - int(t);
-             if (target_slot >= 0 && target_slot < int(K)) {
--                const uint slot_base = s_off + uint(target_slot) * state_slot_stride + state_out_base;
-+                uint phys_slot = uint(target_slot);
-+                if (plane_p0 != 0xFFFFFFFFu && seq_id < 8u && target_slot < 2) {
-+                    phys_slot = ((target_slot == 0 ? plane_p0 : plane_p1) >> (seq_id * 4u)) & 0xFu;
-+                }
-+                const uint slot_base = s_off + phys_slot * state_slot_stride + state_out_base;
-                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                     data_state_out[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
-                 }
-diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp
-index 72c0411..8c59132 100644
---- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm.comp
-@@ -55,6 +55,8 @@ layout(push_constant) uniform Parameters {
-     float scale;
-     uint K;
-     uint state_slot_stride;
-+    uint plane_p0;
-+    uint plane_p1;
- } p;
- 
- layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
-diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp
-index 5f8fc1f..3814577 100644
---- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net_cm2.comp
-@@ -42,6 +42,8 @@ layout(push_constant) uniform Parameters {
-     float scale;
-     uint K;
-     uint state_slot_stride;
-+    uint plane_p0;
-+    uint plane_p1;
- } p;
- 
- layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
 index bd25734..8bc6329 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
@@ -458,27 +490,18 @@ index bd25734..8bc6329 100644
          if ((k & (WARP_SIZE - 1)) == lane) {
              const uint oslot = k / WARP_SIZE;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 88d5ef1..59631e7 100644
+index 88d5ef1..ccb4f02 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -191,6 +191,16 @@ llama_context::llama_context(
-     }
- 
-     cparams.n_rs_seq = params.n_rs_seq;
-+    if (params.moe_cache_size > 0 && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
-+        llm_arch_supports_rs_rollback(model.arch) && hparams.causal_attn) {
-+        if (const char * e = getenv("PS5LM_MOE_GPU_ZERO_SYNC"); e != nullptr && *e != '\0' && atoi(e) == 2) {
-+            if (cparams.n_rs_seq < 2u) {
-+                cparams.n_rs_seq = 2u;
-+                LLAMA_LOG_INFO("%s: PS5LM_MOE_GPU_ZERO_SYNC=2 (lossless): bumping n_rs_seq to %u for 3-plane recurrent rollback\n",
-+                        __func__, cparams.n_rs_seq);
-+            }
-+        }
-+    }
-     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
-         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
-                         __func__, cparams.n_rs_seq);
-@@ -642,6 +652,32 @@ llama_context::llama_context(
+@@ -8,6 +8,7 @@
+ #include "llama-io.h"
+ #include "llama-memory.h"
+ #include "llama-memory-hybrid.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ #include "llama-kv-cache.h"
+ #include "llama-mmap.h"
+@@ -642,6 +643,26 @@ llama_context::llama_context(
                  }
              }
              moe_cache->check_stream(cparams.n_ubatch);
@@ -495,23 +518,17 @@ index 88d5ef1..59631e7 100644
 +                            __func__, mem_supported ? 1 : 0, (int) hparams.swa_type, ok_log ? 1 : 0);
 +                    moe_cache->disable_zero_sync_lossless();
 +                } else if (mem_recr != nullptr && !mem_recr->is_empty_mem()) {
-+                    const bool ok_gdn = (cparams.n_rs_seq >= 2u) && moe_cache->set_gdn_planes(0xFFFFFFFFu, 0xFFFFFFFFu);
-+                    if (ok_gdn) {
-+                        mem_recr->zs_ping_pong_enabled = true;
-+                        LLAMA_LOG_INFO("%s: PS5LM_MOE_GPU_ZERO_SYNC=2 lossless rollback armed (3-plane recurrent ping-pong + GPU miss log)\n", __func__);
-+                    } else {
-+                        LLAMA_LOG_WARN("%s: disabling PS5LM_MOE_GPU_ZERO_SYNC=2 (n_rs_seq=%u, gdn_planes=%d)\n",
-+                                __func__, cparams.n_rs_seq, ok_gdn ? 1 : 0);
-+                        moe_cache->disable_zero_sync_lossless();
-+                    }
++                    LLAMA_LOG_WARN("%s: PS5LM_MOE_GPU_ZERO_SYNC=2 lossless rollback armed (GPU recurrent snapshot + KV/idx rollback + miss log, strict_ranks=%u, max_seqs=%u)\n",
++                            __func__, moe_cache->get_zero_sync_strict_ranks(), moe_cache->get_zs_max_seqs());
 +                } else {
-+                    LLAMA_LOG_INFO("%s: PS5LM_MOE_GPU_ZERO_SYNC=2 lossless rollback armed (KV rollback + GPU miss log)\n", __func__);
++                    LLAMA_LOG_WARN("%s: PS5LM_MOE_GPU_ZERO_SYNC=2 lossless rollback armed (KV rollback + miss log, strict_ranks=%u)\n",
++                            __func__, moe_cache->get_zero_sync_strict_ranks());
 +                }
 +            }
          }
  
          sched_reserve();
-@@ -1931,12 +1967,43 @@ bool llama_context::set_adapter_cvec(
+@@ -1931,6 +1952,9 @@ bool llama_context::set_adapter_cvec(
  }
  
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -521,41 +538,7 @@ index 88d5ef1..59631e7 100644
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
          ret = GGML_STATUS_FAILED;
-         return nullptr;
-     }
- 
-+    // 0056b: push per-seq 3-plane ping-pong write planes to Vulkan GDN and gate lossless zero-sync
-+    bool zs_auto_force_sync = false;
-+    if (moe_cache != nullptr) {
-+        auto * mem_hyb  = dynamic_cast<llama_memory_hybrid *>(memory.get());
-+        auto * mem_recr = mem_hyb ? mem_hyb->get_mem_recr() : dynamic_cast<llama_memory_recurrent *>(memory.get());
-+        if (mem_recr != nullptr && !mem_recr->is_empty_mem()) {
-+            uint32_t p0 = 0xFFFFFFFFu;
-+            uint32_t p1 = 0xFFFFFFFFu;
-+            const bool pp_active = mem_recr->get_gdn_plane_pack(p0, p1);
-+            moe_cache->set_gdn_planes(p0, p1);
-+            if (moe_cache->is_zero_sync_lossless_configured() && !pp_active) {
-+                zs_auto_force_sync = true;
-+            }
-+        } else {
-+            moe_cache->set_gdn_planes(0xFFFFFFFFu, 0xFFFFFFFFu);
-+        }
-+    }
-+    struct zs_force_guard {
-+        llama_moe_cache * cache;
-+        bool active;
-+        zs_force_guard(llama_moe_cache * c, bool a) : cache(c), active(a) {
-+            if (active && cache) { cache->set_zero_sync_force_sync(true); }
-+        }
-+        ~zs_force_guard() {
-+            if (active && cache) { cache->set_zero_sync_force_sync(false); }
-+        }
-+    } zs_guard(moe_cache.get(), zs_auto_force_sync);
-+
-     auto * res = get_gf_res_prev();
-     auto * gf  = res->get_gf();
- 
-@@ -1998,6 +2065,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1998,6 +2022,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -571,80 +554,113 @@ index 88d5ef1..59631e7 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -2521,7 +2597,78 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2521,7 +2554,111 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
 -        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 +        const llm_graph_result * res = nullptr;
-+        const bool zs_lossless_try = (moe_cache != nullptr) && moe_cache->is_zero_sync_lossless_configured();
++        const bool zs_lossless_try = (moe_cache != nullptr) &&
++            moe_cache->is_zero_sync_lossless_configured() &&
++            moe_cache->is_zero_sync_active(ubatch.n_tokens);
 +        if (!zs_lossless_try) {
 +            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 +        } else {
-+            auto * mem_hyb  = dynamic_cast<llama_memory_hybrid *>(memory.get());
-+            auto * mem_recr = mem_hyb ? mem_hyb->get_mem_recr() : dynamic_cast<llama_memory_recurrent *>(memory.get());
-+            auto * mem_attn = mem_hyb ? mem_hyb->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
++            auto * mem_hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
++            auto * mem_hyb     = mem_hyb_idx ? static_cast<llama_memory_hybrid *>(mem_hyb_idx)
++                                             : dynamic_cast<llama_memory_hybrid *>(memory.get());
++            auto * mem_recr    = mem_hyb ? mem_hyb->get_mem_recr() : dynamic_cast<llama_memory_recurrent *>(memory.get());
++            auto * mem_attn    = mem_hyb ? mem_hyb->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
 +            const bool has_recr = (mem_recr != nullptr && !mem_recr->is_empty_mem());
-+            const llama_memory_recurrent::zs_undo_state recr_undo = has_recr ? mem_recr->save_zs_undo() : llama_memory_recurrent::zs_undo_state{};
 +
-+            llama_pos ub_pos_min[LLAMA_MAX_SEQ];
-+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-+                ub_pos_min[s] = std::numeric_limits<llama_pos>::max();
-+            }
-+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-+                for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
-+                    const llama_seq_id sid = ubatch.seq_id[i][j];
-+                    if (sid >= 0 && sid < LLAMA_MAX_SEQ) {
-+                        ub_pos_min[sid] = std::min(ub_pos_min[sid], ubatch.pos[i]);
-+                    }
-+                }
++            llama_memory_recurrent::zs_undo_state recr_undo;
++            std::vector<ggml_zs_snap_region> snap_regions;
++            bool snap_ok = true;
++            if (has_recr) {
++                recr_undo = mem_recr->save_zs_undo();
++                snap_ok = mem_recr->collect_zs_snap_regions(ubatch, moe_cache->get_zs_max_seqs(), snap_regions) &&
++                          moe_cache->zs_snapshot(snap_regions.data(), snap_regions.size(), /*restore=*/false);
 +            }
 +
-+            constexpr int max_zs_attempts = 4; // attempts 0..2: zero-sync retry after APR admit; attempt 3: guaranteed sync APR fallback
-+            for (int zs_attempt = 0; zs_attempt < max_zs_attempts; ++zs_attempt) {
-+                const bool force_sync = (zs_attempt == max_zs_attempts - 1);
-+                if (force_sync) {
-+                    moe_cache->set_zero_sync_force_sync(true);
-+                }
++            if (!snap_ok) {
++                moe_cache->set_zero_sync_force_sync(true);
 +                res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
-+                if (force_sync) {
-+                    moe_cache->set_zero_sync_force_sync(false);
++                moe_cache->set_zero_sync_force_sync(false);
++                if (res) {
++                    moe_cache->record_zs_step(false, true);
 +                }
-+                if (!res) {
-+                    break;
++            } else {
++                llama_pos ub_pos_min[LLAMA_MAX_SEQ];
++                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++                    ub_pos_min[s] = std::numeric_limits<llama_pos>::max();
 +                }
-+                if (!last_ubatch_zs_lossless || last_ubatch_zs_miss_ptr == nullptr) {
-+                    if (force_sync) {
-+                        moe_cache->record_zs_step(false, true);
-+                    }
-+                    break;
-+                }
-+
-+                // Wait on the GPU fence (same fence that output access will wait on -> 0 extra sync on hit steps)
-+                ggml_backend_sched_synchronize(sched.get());
-+                const uint32_t miss_cnt = last_ubatch_zs_miss_ptr[0];
-+                if (miss_cnt == 0u) {
-+                    moe_cache->record_zs_step(zs_attempt == 0, false);
-+                    break;
-+                }
-+
-+                // Miss in strict top ranks: admit missed experts via coalesced APR DMA, rollback memory, and retry!
-+                bool overflow = false;
-+                const size_t n_admitted = moe_cache->admit_missed_experts_sync(last_ubatch_zs_miss_ptr, overflow);
-+
-+                if (has_recr) {
-+                    mem_recr->restore_zs_undo(recr_undo);
-+                }
-+                if (mem_attn != nullptr) {
-+                    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-+                        if (ub_pos_min[s] != std::numeric_limits<llama_pos>::max()) {
-+                            mem_attn->seq_rm(s, ub_pos_min[s], -1);
++                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                    for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
++                        const llama_seq_id sid = ubatch.seq_id[i][j];
++                        if (sid >= 0 && sid < LLAMA_MAX_SEQ) {
++                            ub_pos_min[sid] = std::min(ub_pos_min[sid], ubatch.pos[i]);
 +                        }
 +                    }
 +                }
 +
-+                if (overflow || n_admitted == 0) {
-+                    zs_attempt = max_zs_attempts - 2; // next iteration forces synchronous APR path
++                constexpr int max_zs_attempts = 4; // attempts 0..2: zero-sync retry after APR admit; attempt 3: guaranteed sync APR fallback
++                for (int zs_attempt = 0; zs_attempt < max_zs_attempts; ++zs_attempt) {
++                    const bool force_sync = (zs_attempt == max_zs_attempts - 1);
++                    if (force_sync) {
++                        moe_cache->set_zero_sync_force_sync(true);
++                    }
++                    res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++                    if (force_sync) {
++                        moe_cache->set_zero_sync_force_sync(false);
++                    }
++                    if (!res) {
++                        break;
++                    }
++                    if (!last_ubatch_zs_lossless || last_ubatch_zs_miss_ptr == nullptr) {
++                        if (force_sync) {
++                            moe_cache->record_zs_step(false, true);
++                        }
++                        break;
++                    }
++
++                    // Wait on the GPU fence (same fence that output access will wait on -> 0 extra sync on hit steps)
++                    ggml_backend_sched_synchronize(sched.get());
++                    const uint32_t miss_cnt = last_ubatch_zs_miss_ptr[0];
++                    if (miss_cnt == 0u) {
++                        moe_cache->record_zs_step(zs_attempt == 0, false);
++                        break;
++                    }
++
++                    // Miss in strict top ranks: admit missed experts via coalesced APR DMA, rollback GPU+KV+idx state, and retry!
++                    bool overflow = false;
++                    const size_t n_admitted = moe_cache->admit_missed_experts_sync(last_ubatch_zs_miss_ptr, overflow);
++
++                    if (has_recr) {
++                        mem_recr->restore_zs_undo(recr_undo);
++                        if (!moe_cache->zs_snapshot(snap_regions.data(), snap_regions.size(), /*restore=*/true)) {
++                            LLAMA_LOG_ERROR("%s: zs_snapshot restore failed on retry\n", __func__);
++                            status = GGML_STATUS_FAILED;
++                            res = nullptr;
++                            break;
++                        }
++                    }
++                    if (mem_hyb_idx != nullptr) {
++                        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++                            if (ub_pos_min[s] != std::numeric_limits<llama_pos>::max()) {
++                                mem_hyb_idx->rollback_attn_idx(s, ub_pos_min[s]);
++                            }
++                        }
++                    } else if (mem_attn != nullptr) {
++                        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++                            if (ub_pos_min[s] != std::numeric_limits<llama_pos>::max()) {
++                                mem_attn->seq_rm(s, ub_pos_min[s], -1);
++                            }
++                        }
++                    }
++
++                    if (overflow || n_admitted == 0) {
++                        zs_attempt = max_zs_attempts - 2; // next iteration forces synchronous APR path
++                    }
 +                }
 +            }
 +        }
@@ -664,429 +680,167 @@ index 47d1d32..a488cdf 100644
  
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
-diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 6852e03..3ff1db3 100644
---- a/src/llama-graph.cpp
-+++ b/src/llama-graph.cpp
-@@ -697,6 +697,37 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
-     }
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 497404e..3c8adea 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -262,6 +262,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
+     return get_mem_attn()->seq_rm(seq_id, p0, p1);
  }
  
-+static void set_input_rs_conv_slots(ggml_tensor * s_conv_slots, const llama_memory_recurrent_context * mctx) {
-+    if (!s_conv_slots) {
-+        return;
++void llama_memory_hybrid_idx::rollback_attn_idx(llama_seq_id seq_id, llama_pos p0) {
++    if (mem_idx) {
++        const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
++        mem_idx->seq_rm(seq_id, p0, -1);
++        mem_idx_stale_set(seq_id, stale);
 +    }
-+    const int64_t Kw     = s_conv_slots->ne[0];
-+    const int64_t n_seqs = s_conv_slots->ne[2];
-+    GGML_ASSERT(Kw >= 1 && Kw <= 2 && n_seqs <= 8);
-+    int32_t tmp[16];
-+    for (int64_t s = 0; s < n_seqs; ++s) {
-+        if (Kw == 1) {
-+            tmp[s] = (int32_t) mctx->out_plane((int) s, 0);
-+        } else {
-+            // window w=0 is older token (rollback-1 -> out_plane[1]), w=1 is newest token (final -> out_plane[0])
-+            tmp[s * Kw + 0] = (int32_t) mctx->out_plane((int) s, 1);
-+            tmp[s * Kw + 1] = (int32_t) mctx->out_plane((int) s, 0);
-+        }
-+    }
-+    ggml_backend_tensor_set(s_conv_slots, tmp, 0, ggml_nbytes(s_conv_slots));
++
++    get_mem_attn()->seq_rm(seq_id, p0, -1);
 +}
 +
-+static bool can_reuse_rs_conv_slots(const ggml_tensor * s_conv_slots, const llama_memory_recurrent_context * mctx, const llama_ubatch & ubatch) {
-+    const bool cur_pp = mctx->is_ping_pong_active();
-+    if (cur_pp != (s_conv_slots != nullptr)) {
-+        return false;
-+    }
-+    if (s_conv_slots != nullptr) {
-+        return s_conv_slots->ne[0] == ubatch.n_seq_tokens && s_conv_slots->ne[2] == ubatch.n_seqs;
-+    }
-+    return true;
-+}
+ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
+     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 273b898..0d27b9b 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -78,6 +78,9 @@ public:
+ 
+     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+ 
++    // 0056c: roll back mem_idx (including stale markers) and mem_attn without touching mem_recr
++    void rollback_attn_idx(llama_seq_id seq_id, llama_pos p0);
 +
- void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-     GGML_UNUSED(ubatch);
- 
-@@ -711,6 +742,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->s_copy(i);
-         }
-     }
-+
-+    set_input_rs_conv_slots(s_conv_slots, mctx);
- }
- 
- bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-@@ -727,6 +760,8 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-     res &= head == mctx->get_head();
-     res &= rs_z == mctx->get_rs_z();
- 
-+    res &= can_reuse_rs_conv_slots(s_conv_slots, mctx, params.ubatch);
-+
-     return res;
- }
- 
-@@ -1432,6 +1467,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
-     }
-+
-+    set_input_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr());
- }
- 
- bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
-@@ -1452,6 +1489,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
- 
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= can_reuse_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr(), params.ubatch);
- 
-     return res;
- }
-@@ -1478,6 +1516,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
-     }
-+
-+    set_input_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr());
- }
- 
- bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
-@@ -1497,6 +1537,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
- 
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= can_reuse_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr(), params.ubatch);
- 
-     return res;
- }
-@@ -1535,6 +1576,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
-     }
-+
-+    set_input_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr());
- }
- 
- bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
-@@ -1568,6 +1611,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
- 
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= can_reuse_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr(), params.ubatch);
- 
-     return res;
- }
-@@ -1614,6 +1658,8 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
-     }
-+
-+    set_input_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr());
- }
- 
- bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
-@@ -1653,6 +1699,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
- 
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= can_reuse_rs_conv_slots(inp_rs->s_conv_slots, mctx->get_recr(), params.ubatch);
- 
-     return res;
- }
-@@ -4442,6 +4489,12 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
-     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
-     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
- 
-+    if (mctx_cur->is_ping_pong_active() && ubatch.n_seq_tokens >= 1 && ubatch.n_seq_tokens <= 2) {
-+        inp->s_conv_slots = ggml_new_tensor_3d(ctx0, GGML_TYPE_I32, ubatch.n_seq_tokens, 1, n_seqs);
-+        ggml_set_input(inp->s_conv_slots);
-+        ggml_set_name(inp->s_conv_slots, "rs_s_conv_slots");
-+    }
-+
-     inp->head = mctx_cur->get_head();
-     inp->rs_z = mctx_cur->get_rs_z();
- 
-@@ -4488,6 +4541,24 @@ void llm_graph_context::build_conv_state_store(
-     const size_t row_size  = s->nb[1];
-     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
- 
-+    if (inp->s_conv_slots != nullptr && n == inp->s_conv_slots->ne[0]) {
-+        const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
-+        const int64_t Kw = n;
-+
-+        ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
-+                n_cols, Kw, channels, n_seqs,
-+                ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
-+                ggml_row_size(conv_x->type, n - (Kw - 1)));
-+
-+        ggml_tensor * slots = ggml_view_4d(ctx0, s,
-+                n_cols, K, channels, n_seqs,
-+                (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
-+                cell_offs);
-+
-+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, inp->s_conv_slots));
-+        return;
-+    }
-+
-     if (!need_rs_snapshots(n)) {
-         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
-                 n_cols, channels, n_seqs,
-diff --git a/src/llama-graph.h b/src/llama-graph.h
-index e2ff497..0a7e7c5 100644
---- a/src/llama-graph.h
-+++ b/src/llama-graph.h
-@@ -351,6 +351,7 @@ public:
-     // and shared across layers which use build_rs
-     ggml_tensor * s_copy_main; // I32 [n_seqs]
-     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
-+    ggml_tensor * s_conv_slots = nullptr; // I32 [Kw, 1, n_seqs] when 3-plane ping-pong is active
- 
-     const llama_memory_recurrent_context * mctx;
+     // The model's indexer pool size.
+     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
  
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 2bb8ef1..d3985d0 100644
+index 2bb8ef1..e031e25 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
-@@ -149,10 +149,14 @@ void llama_memory_recurrent::clear(bool data) {
-         cells[i].src = -1;
-         cells[i].tail = -1;
-         cells[i].rs_max = 0;
-+        cells[i].plane_map = { 0, 1, 2 };
-+        cells[i].in_plane  = 0;
-+        cells[i].out_plane = { 0, 1 };
+@@ -1379,3 +1379,105 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
      }
- 
-     head = 0;
-     used = 0;
-+    ping_pong_active = false;
- 
-     if (data) {
-         for (auto & [_, buf] : ctxs_bufs) {
-@@ -245,6 +249,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
-                 }
-                 cells[i].pos = -1;
-                 cells[i].src = -1;
-+                cells[i].plane_map = { 0, 1, 2 };
-+                cells[i].in_plane  = 0;
-+                cells[i].out_plane = { 0, 1 };
-                 if (new_head == size) {
-                     new_head = i;
-                 }
-@@ -492,8 +499,12 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
-     // simply remember the full state because it is very small for this type of cache
-     // TODO: optimize
-     auto org_cells = cells;
-+    auto org_rs_idx = rs_idx;
-     auto org_used = used;
-     auto org_head = head;
-+    auto org_n    = n;
-+    auto org_rs_z = rs_z;
-+    auto org_pp   = ping_pong_active;
- 
-     bool success = true;
- 
-@@ -506,8 +517,12 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
- 
-     // restore the original state
-     cells = std::move(org_cells);
-+    rs_idx = std::move(org_rs_idx);
-     used = org_used;
-     head = org_head;
-+    n    = org_n;
-+    rs_z = org_rs_z;
-+    ping_pong_active = org_pp;
- 
-     return success;
+     return (int32_t)(idx * mem->size) + src0;
  }
-@@ -615,6 +630,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
-                 auto & orig_cell = cells[seq_meta.tail];
-                 empty_cell.pos = orig_cell.pos;
-                 empty_cell.src = orig_cell.src;
-+                empty_cell.plane_map = orig_cell.plane_map;
-                 orig_cell.seq_id.erase(seq_id);
-                 empty_cell.seq_id.insert(seq_id); // will be overwritten
-                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
-@@ -646,6 +662,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
-             std::swap(dst_cell.pos, src_cell.pos);
-             std::swap(dst_cell.src, src_cell.src);
-             std::swap(dst_cell.seq_id, src_cell.seq_id);
-+            std::swap(dst_cell.plane_map, src_cell.plane_map);
- 
-             // swap tails
-             for (uint32_t j = 0; j < size; ++j) {
-@@ -701,14 +718,47 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
-             }
-         }
- 
-+        const uint32_t span = (uint32_t)(max - min + 1);
-+        const bool do_pp = zs_ping_pong_enabled && n_rs_seq >= 2 &&
-+                           n_seq_tokens >= 1 && n_seq_tokens <= 2 &&
-+                           n_seqs <= 8 && span == n_seqs;
-+        ping_pong_active = do_pp;
 +
-         for (int i = min; i <= max; ++i) {
-+            uint8_t p_in = 0;
-             if (cells[i].src < 0) {
-                 GGML_ASSERT(rs_z >= 0);
-                 cells[i].src0 = rs_z;
-+                p_in = 0;
-             } else {
-                 // Stage the source ids for all used cells to allow correct seq_* behavior
-                 // and still make these values available when setting the inputs
-                 cells[i].src0 = cells[i].src;
-+                uint32_t r = 0;
-+                if (n_rs_seq > 0 && !cells[i].seq_id.empty()) {
-+                    const llama_seq_id seq = *cells[i].seq_id.begin();
-+                    if (seq >= 0 && (size_t) seq < rs_idx.size()) {
-+                        r = rs_idx[seq];
-+                        rs_idx[seq] = 0;
-+                    }
-+                }
-+                p_in = (r < 3) ? cells[i].plane_map[r] : (uint8_t) r;
-+            }
-+            cells[i].in_plane = p_in;
-+            if (do_pp) {
-+                const uint8_t p0 = (p_in == 0) ? 1 : 0;
-+                const uint8_t p1 = (p_in == 2) ? 1 : 2;
-+                cells[i].out_plane[0] = p0;
-+                cells[i].out_plane[1] = p1;
-+                if (n_seq_tokens == 1) {
-+                    cells[i].plane_map = { p0, p_in, p1 };
-+                } else {
-+                    cells[i].plane_map = { p0, p1, p_in };
-+                }
-+            } else {
-+                cells[i].out_plane[0] = 0;
-+                cells[i].out_plane[1] = 1;
-+                cells[i].plane_map    = { 0, 1, 2 };
-             }
-             cells[i].src = i; // avoid moving or clearing twice
-         }
-@@ -817,7 +867,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
-                 }
-             }
- 
--            const uint32_t cell_id = rs_idx_cur * size + (cell.src >= 0 ? cell.src : (int32_t) i);
-+            const uint32_t phys_plane = (rs_idx_cur < 3) ? (uint32_t) cell.plane_map[rs_idx_cur] : rs_idx_cur;
-+            const uint32_t cell_id = phys_plane * size + (cell.src >= 0 ? cell.src : (int32_t) i);
-             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
-                 cell_ranges_data.emplace_back(cell_id, cell_id + 1);
-             } else {
-@@ -890,6 +941,14 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
-     if (n_rs_seq != 0) {
-         set_rs_idx(seq_id, 0);
-     }
-+    for (uint32_t i = 0; i < size; ++i) {
-+        if (seq_id == -1 || cells[i].has_seq_id(seq_id)) {
-+            cells[i].plane_map = { 0, 1, 2 };
-+            cells[i].in_plane  = 0;
-+            cells[i].out_plane = { 0, 1 };
-+        }
-+    }
-+    ping_pong_active = false;
- }
- 
- void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
-@@ -1360,6 +1419,35 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
-     return mem->p_l[il];
- }
- 
 +llama_memory_recurrent::zs_undo_state llama_memory_recurrent::save_zs_undo() const {
-+    return { cells, rs_idx, head, n, used, rs_z, ping_pong_active };
++    zs_undo_state st;
++    st.cells  = cells;
++    st.rs_idx = rs_idx;
++    st.head   = head;
++    st.n      = n;
++    st.used   = used;
++    st.rs_z   = rs_z;
++    return st;
 +}
 +
 +void llama_memory_recurrent::restore_zs_undo(const zs_undo_state & st) {
-+    cells            = st.cells;
-+    rs_idx           = st.rs_idx;
-+    head             = st.head;
-+    n                = st.n;
-+    used             = st.used;
-+    rs_z             = st.rs_z;
-+    ping_pong_active = st.ping_pong_active;
++    cells  = st.cells;
++    rs_idx = st.rs_idx;
++    head   = st.head;
++    n      = st.n;
++    used   = st.used;
++    rs_z   = st.rs_z;
 +}
 +
-+bool llama_memory_recurrent::get_gdn_plane_pack(uint32_t & p0, uint32_t & p1) const {
-+    if (!ping_pong_active || n == 0 || n > 8) {
-+        p0 = 0xFFFFFFFFu;
-+        p1 = 0xFFFFFFFFu;
++bool llama_memory_recurrent::collect_zs_snap_regions(
++        const llama_ubatch & ubatch,
++        uint32_t max_seqs,
++        std::vector<ggml_zs_snap_region> & out) const {
++    out.clear();
++    if (is_empty() || ubatch.n_seqs == 0 || ubatch.n_seqs > max_seqs || ubatch.n_seq_tokens == 0) {
 +        return false;
 +    }
-+    p0 = 0u;
-+    p1 = 0u;
-+    for (uint32_t s = 0; s < n; ++s) {
-+        p0 |= ((uint32_t)(cells[head + s].out_plane[0] & 0xFu)) << (s * 4u);
-+        p1 |= ((uint32_t)(cells[head + s].out_plane[1] & 0xFu)) << (s * 4u);
++
++    const uint32_t n_seqs       = ubatch.n_seqs;
++    const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
++
++    int32_t min_tail = (int32_t) size;
++    std::vector<std::pair<int32_t, uint32_t>> seq_cells; // (cell_id, input_plane)
++    seq_cells.reserve(n_seqs);
++
++    for (uint32_t s = 0; s < n_seqs; ++s) {
++        const uint32_t i = s * n_seq_tokens;
++        if (ubatch.n_seq_id[i] != 1) {
++            return false;
++        }
++        const llama_seq_id seq_id = ubatch.seq_id[i][0];
++        if (seq_id < 0 || (uint32_t) seq_id >= size) {
++            return false;
++        }
++        const int32_t tail = cells[seq_id].tail;
++        if (tail < 0 || (uint32_t) tail >= size) {
++            return false; // brand-new sequence (first token) -> fall back to sync APR
++        }
++        const auto & cell = cells[tail];
++        if (cell.src != tail || cell.seq_id.size() != 1 || !cell.has_seq_id(seq_id)) {
++            return false; // pending move or shared cell -> fall back to sync APR
++        }
++        uint32_t p_in = 0;
++        if (n_rs_seq > 0 && (size_t) seq_id < rs_idx.size()) {
++            p_in = rs_idx[seq_id];
++            if (p_in > n_rs_seq) {
++                return false;
++            }
++        }
++        if (tail < min_tail) {
++            min_tail = tail;
++        }
++        seq_cells.emplace_back(tail, p_in);
 +    }
-+    return true;
-+}
 +
- int32_t llama_memory_recurrent_context::s_copy(int i) const {
-     const uint32_t cell_idx = i + mem->head;
-     const int32_t  src0     = mem->cells[cell_idx].src0;
-@@ -1368,14 +1456,22 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
-         return src0;
-     }
- 
--    uint32_t idx = 0;
--    if (!mem->cells[cell_idx].seq_id.empty()) {
--        const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
--        if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
--            idx = mem->rs_idx[seq];
--            // reset rollback idx
--            mem->rs_idx[seq] = 0;
--        }
-+    return (int32_t)((uint32_t) mem->cells[cell_idx].in_plane * mem->size) + src0;
-+}
++    // Ensure find_slot() will perform zero cell swaps for multi-seq batches
++    if (n_seqs > 1) {
++        for (uint32_t s = 0; s < n_seqs; ++s) {
++            if (seq_cells[s].first != min_tail + (int32_t) s) {
++                return false;
++            }
++        }
++    }
 +
-+bool llama_memory_recurrent_context::is_ping_pong_active() const {
-+    return !is_full && mem->ping_pong_active;
-+}
++    for (const auto & [cell_id, p_in] : seq_cells) {
++        const uint32_t row = p_in * size + (uint32_t) cell_id;
++        for (size_t il = 0; il < s_l.size(); ++il) {
++            if (s_l[il] != nullptr) {
++                if (row >= (uint32_t) s_l[il]->ne[1]) {
++                    return false;
++                }
++                out.push_back({ s_l[il], (size_t) row * s_l[il]->nb[1], s_l[il]->nb[1] });
++            }
++            if (r_l[il] != nullptr) {
++                if (row >= (uint32_t) r_l[il]->ne[1]) {
++                    return false;
++                }
++                out.push_back({ r_l[il], (size_t) row * r_l[il]->nb[1], r_l[il]->nb[1] });
++            }
++            if (p_l[il] != nullptr) {
++                if (row >= (uint32_t) p_l[il]->ne[1]) {
++                    return false;
++                }
++                out.push_back({ p_l[il], (size_t) row * p_l[il]->nb[1], p_l[il]->nb[1] });
++            }
++        }
++    }
 +
-+uint8_t llama_memory_recurrent_context::out_plane(int s, int slot) const {
-+    return mem->cells[mem->head + s].out_plane[slot];
++    return !out.empty();
 +}
-+
-+bool llama_memory_recurrent_context::get_gdn_plane_pack(uint32_t & p0, uint32_t & p1) const {
-+    if (is_full) {
-+        p0 = 0xFFFFFFFFu;
-+        p1 = 0xFFFFFFFFu;
-+        return false;
-     }
--    return (int32_t)(idx * mem->size) + src0;
-+    return mem->get_gdn_plane_pack(p0, p1);
- }
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index 6442fc1..3afb9ae 100644
+index 6442fc1..b80faf8 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
-@@ -4,6 +4,7 @@
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "ggml-backend.h"
+ #include "llama-batch.h"
  #include "llama-graph.h"
  #include "llama-memory.h"
- 
-+#include <array>
- #include <map>
- #include <set>
- #include <vector>
-@@ -96,6 +97,12 @@ public:
-         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
-         uint32_t rs_max = 0;
- 
-+        // 0056b: 3-plane ping-pong physical plane mapping for zero-copy lossless rollback
-+        // plane_map[r] = physical plane holding rollback-r state (0=current, 1=1-back, 2=2-back)
-+        std::array<uint8_t, 3> plane_map = { 0, 1, 2 };
-+        uint8_t                in_plane  = 0;
-+        std::array<uint8_t, 2> out_plane = { 0, 1 };
-+
-         std::set<llama_seq_id> seq_id;
- 
-         bool has_seq_id(const llama_seq_id & id) const {
-@@ -111,6 +118,25 @@ public:
+@@ -111,6 +112,21 @@ public:
          }
      };
  
-+    // 0056b: 3-plane ping-pong control and CPU-only undo snapshot (zero GPU copy rollback)
-+    bool zs_ping_pong_enabled = false;
-+    bool ping_pong_active     = false;
-+
++    // 0056c: lossless GPU zero-sync rollback metadata + GPU snapshot region collector
 +    struct zs_undo_state {
 +        std::vector<mem_cell> cells;
 +        std::vector<uint32_t> rs_idx;
@@ -1094,30 +848,18 @@ index 6442fc1..3afb9ae 100644
 +        uint32_t n    = 0;
 +        uint32_t used = 0;
 +        int32_t  rs_z = -1;
-+        bool     ping_pong_active = false;
 +    };
 +
 +    zs_undo_state save_zs_undo() const;
 +    void restore_zs_undo(const zs_undo_state & st);
-+    bool get_gdn_plane_pack(uint32_t & p0, uint32_t & p1) const;
++    bool collect_zs_snap_regions(const llama_ubatch & ubatch, uint32_t max_seqs, std::vector<ggml_zs_snap_region> & out) const;
 +    bool is_empty_mem() const { return is_empty(); }
 +
      std::vector<mem_cell> cells;
  
      // per layer
-@@ -187,6 +213,10 @@ public:
- 
-     int32_t s_copy(int i) const;
- 
-+    bool    is_ping_pong_active() const;
-+    uint8_t out_plane(int s, int slot) const;
-+    bool    get_gdn_plane_pack(uint32_t & p0, uint32_t & p1) const;
-+
- private:
-     const llama_memory_status status;
- 
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 9036c6f..4f72bbd 100644
+index 9036c6f..a6ddda2 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -59,6 +59,8 @@ struct moe_cache_lru {
@@ -1148,15 +890,16 @@ index 9036c6f..4f72bbd 100644
              if (!is_selected(il, key_of[s])) {
                  return s;
              }
-@@ -648,10 +655,18 @@ struct llama_moe_cache::impl {
+@@ -648,10 +655,19 @@ struct llama_moe_cache::impl {
      uint64_t stats_skipped_exp = 0;
      uint64_t stats_skip_zero_layers = 0;
  
 -    // 0054: GPU-side 1-graph zero-sync decode (device-resident slot_map_dev + GPU uncached renorm)
-+    // 0054/0056b: GPU-side 1-graph zero-sync decode (mode 1=0054 lossy, mode 2=0056b lossless rollback+APR)
++    // 0054/0056c: GPU-side 1-graph zero-sync decode (mode 1=0054 lossy, mode 2=0056c lossless GPU-snapshot rollback+APR)
 +    int32_t      gpu_zero_sync_mode = 0;
      bool         gpu_zero_sync      = false;
 +    uint32_t     zs_strict_ranks    = 0;
++    uint32_t     zs_max_seqs        = 2;
 +    bool         zs_force_sync      = false;
      int32_t      zero_sync_fill_pct = 85;
      mutable bool zero_sync_logged   = false;
@@ -1168,7 +911,7 @@ index 9036c6f..4f72bbd 100644
  
      // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
      FILE * trace = nullptr;
-@@ -717,11 +732,20 @@ struct llama_moe_cache::impl {
+@@ -717,11 +733,24 @@ struct llama_moe_cache::impl {
              opt_max_tok = std::clamp<int64_t>(atoll(e), 1, 32);
          }
          if (const char * e = getenv("PS5LM_MOE_GPU_ZERO_SYNC"); e != nullptr && *e != '\0') {
@@ -1184,14 +927,18 @@ index 9036c6f..4f72bbd 100644
 +            }
 +        }
 +        if (gpu_zero_sync_mode == 2) {
++            zero_sync_fill_pct = 20;
 +            zs_strict_ranks = (uint32_t) std::min<int32_t>(2, n_expert_used);
 +            if (const char * e = getenv("PS5LM_MOE_ZERO_SYNC_STRICT_RANKS"); e != nullptr && *e != '\0') {
 +                const int v = atoi(e);
 +                zs_strict_ranks = (v <= 0) ? (uint32_t) n_expert_used : (uint32_t) std::clamp(v, 1, n_expert_used);
++            }
++            if (const char * e = getenv("PS5LM_MOE_ZS_MAX_SEQS"); e != nullptr && *e != '\0') {
++                zs_max_seqs = (uint32_t) std::clamp(atoi(e), 1, 4);
              }
          }
          if (const char * e = getenv("PS5LM_MOE_ZERO_SYNC_FILL_PCT"); e != nullptr && *e != '\0') {
-@@ -1217,8 +1241,8 @@ struct llama_moe_cache::impl {
+@@ -1217,8 +1246,8 @@ struct llama_moe_cache::impl {
                  any_direct |= d.direct_vram;
              }
              if (cache_bias > 0.0f || skip_weight > 0.0f || gpu_zero_sync) {
@@ -1202,7 +949,7 @@ index 9036c6f..4f72bbd 100644
              }
              if (any_direct) {
                  apr_overlap_gpu = true;
-@@ -2875,10 +2899,14 @@ struct llama_moe_cache::impl {
+@@ -2875,10 +2904,14 @@ struct llama_moe_cache::impl {
                  name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
          };
          log("ubatch <= 8", stats_small);
@@ -1220,7 +967,7 @@ index 9036c6f..4f72bbd 100644
          }
          log("ubatch  > 8", stats_large);
          if (stats_copy.hits > 0) {
-@@ -3102,7 +3130,7 @@ bool llama_moe_cache::overlap_enabled() const {
+@@ -3102,7 +3135,7 @@ bool llama_moe_cache::overlap_enabled() const {
  }
  
  bool llama_moe_cache::is_zero_sync_active(int64_t n_tokens) const {
@@ -1229,14 +976,14 @@ index 9036c6f..4f72bbd 100644
          pimpl->n_zero != 0 || pimpl->groups.empty()) {
          return false;
      }
-@@ -3127,12 +3155,240 @@ bool llama_moe_cache::is_zero_sync_active(int64_t n_tokens) const {
+@@ -3127,12 +3160,250 @@ bool llama_moe_cache::is_zero_sync_active(int64_t n_tokens) const {
      }
      if (any_group && !pimpl->zero_sync_logged) {
          pimpl->zero_sync_logged = true;
 -        LLAMA_LOG_INFO("llama_moe_cache: %s GPU zero-sync ENGAGED (0054: 1-graph decode, zero per-layer CPU sync, fill_pct>=%d%%)\n",
 -            pimpl->is_mtp_cache ? "MTP" : "main", pimpl->zero_sync_fill_pct);
-+        LLAMA_LOG_INFO("llama_moe_cache: %s GPU zero-sync ENGAGED (mode=%d, strict_ranks=%u, fill_pct>=%d%%)\n",
-+            pimpl->is_mtp_cache ? "MTP" : "main", pimpl->gpu_zero_sync_mode, pimpl->zs_strict_ranks, pimpl->zero_sync_fill_pct);
++        LLAMA_LOG_WARN("llama_moe_cache: %s GPU zero-sync ENGAGED (mode=%d, strict_ranks=%u, max_seqs=%u, fill_pct>=%d%%)\n",
++            pimpl->is_mtp_cache ? "MTP" : "main", pimpl->gpu_zero_sync_mode, pimpl->zs_strict_ranks, pimpl->zs_max_seqs, pimpl->zero_sync_fill_pct);
      }
      return any_group;
  }
@@ -1253,6 +1000,10 @@ index 9036c6f..4f72bbd 100644
 +
 +uint32_t llama_moe_cache::get_zero_sync_strict_ranks() const {
 +    return pimpl->zs_strict_ranks;
++}
++
++uint32_t llama_moe_cache::get_zs_max_seqs() const {
++    return pimpl->zs_max_seqs;
 +}
 +
 +void llama_moe_cache::set_zero_sync_force_sync(bool force) {
@@ -1288,18 +1039,24 @@ index 9036c6f..4f72bbd 100644
 +    }
 +}
 +
-+bool llama_moe_cache::set_gdn_planes(uint32_t plane_p0, uint32_t plane_p1) {
-+    bool any = false;
-+    bool all_ok = true;
-+    for (const auto & d : pimpl->devices) {
-+        if (d.backend != nullptr) {
-+            any = true;
-+            if (!ggml_backend_graph_set_gdn_planes(d.backend, plane_p0, plane_p1)) {
-+                all_ok = false;
-+            }
++bool llama_moe_cache::zs_snapshot(const ggml_zs_snap_region * regions, size_t n_regions, bool restore) {
++    if (!regions || n_regions == 0 || pimpl->groups.empty()) {
++        return false;
++    }
++    ggml_backend_t primary = nullptr;
++    for (const auto & g : pimpl->groups) {
++        if (g.n_slots == 0) { continue; }
++        ggml_backend_t b = pimpl->devices[g.id].backend;
++        if (primary == nullptr) {
++            primary = b;
++        } else if (primary != b) {
++            return false; // single-GPU snapshot
 +        }
 +    }
-+    return any && all_ok;
++    if (primary == nullptr) {
++        return false;
++    }
++    return ggml_backend_graph_zs_snapshot(primary, regions, n_regions, restore);
 +}
 +
 +size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, bool & overflow) {
@@ -1459,7 +1216,7 @@ index 9036c6f..4f72bbd 100644
 +    if (sync_fallback) {
 +        pimpl->zs_sync_fallbacks += 1;
 +    }
-+    if (pimpl->zs_steps % 200 == 0) {
++    if (pimpl->zs_steps % 100 == 0) {
 +        LLAMA_LOG_WARN("llama_moe_cache: zs-lossless (%s, strict_ranks=%u): steps=%llu, hit1=%llu (%.1f%%), retries=%llu, sync_fb=%llu, admitted=%llu\n",
 +            pimpl->is_mtp_cache ? "MTP" : "main", pimpl->zs_strict_ranks,
 +            (unsigned long long) pimpl->zs_steps, (unsigned long long) pimpl->zs_hit_steps,
@@ -1473,10 +1230,10 @@ index 9036c6f..4f72bbd 100644
      if (is_zero_sync_active(n_tokens)) {
          if (il >= 0 && (size_t) il < pimpl->layers.size()) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 3f506f8..d683ed2 100644
+index 3f506f8..116e026 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
-@@ -74,9 +74,20 @@ public:
+@@ -74,9 +74,21 @@ public:
      // per-layer VRAM residency bias tensor [n_expert] when PS5LM_MOE_CACHE_BIAS > 0 and n_tokens <= opt_max_tokens
      ggml_tensor * get_bias_tensor(int32_t il, int64_t n_tokens) const;
  
@@ -1484,30 +1241,18 @@ index 3f506f8..d683ed2 100644
 +    // true when 0054/0056b GPU-side 1-graph zero-sync decode is armed and cache is warm for n_tokens
      bool is_zero_sync_active(int64_t n_tokens) const;
  
-+    // 0056b: lossless GPU zero-sync mode (PS5LM_MOE_GPU_ZERO_SYNC=2)
++    // 0056c: lossless GPU zero-sync mode (PS5LM_MOE_GPU_ZERO_SYNC=2)
 +    bool     is_zero_sync_lossless_configured() const;
 +    void     disable_zero_sync_lossless();
 +    uint32_t get_zero_sync_strict_ranks() const;
++    uint32_t get_zs_max_seqs() const;
 +    void     set_zero_sync_force_sync(bool force);
 +    bool     arm_zs_miss_log(uint32_t ** out_ptr);
 +    void     disarm_zs_miss_log();
-+    bool     set_gdn_planes(uint32_t plane_p0, uint32_t plane_p1);
++    bool     zs_snapshot(const ggml_zs_snap_region * regions, size_t n_regions, bool restore);
 +    size_t   admit_missed_experts_sync(const uint32_t * miss_log, bool & overflow);
 +    void     record_zs_step(bool hit_first_try, bool sync_fallback);
 +
      // ggml_backend_sched copy callback, returns false if src is not a slot map
      bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
  
-diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index a876b1b..ce362b5 100644
---- a/src/models/delta-net-base.cpp
-+++ b/src/models/delta-net-base.cpp
-@@ -95,7 +95,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
-     const int64_t n_seqs       = s->ne[3];
-     const int64_t n_seq_tokens = q->ne[2];
- 
--    const bool keep = need_rs_snapshots(n_seq_tokens);
-+    const bool keep = need_rs_snapshots(n_seq_tokens) || mctx_cur->is_ping_pong_active();
- 
-     if (!keep) {
-         auto attn_out = build_delta_net(q, k, v, g, b, s);
