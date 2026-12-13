@@ -1,0 +1,233 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 4d66db4..718329c 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1508,12 +1508,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    // 0058: Adaptive 3-bucket DFlash2 verification truncation (N=8 / N=4 / N=2 -> n_emit=7 / 3 / 1)
++    // Always denoises full trained block_size, truncates emitted draft tail by per-seq EMA acceptance length.
++    bool               adaptive_enabled = false;
++    float              p_min_override   = 0.0f;
++    std::vector<float> ema_acc;
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
++        ema_acc.assign(n_seq, 5.0f);
++        if (const char * e = getenv("PS5LM_DFLASH_ADAPTIVE"); e != nullptr && *e != '\0') {
++            adaptive_enabled = (atoi(e) != 0);
++        }
++        if (const char * e = getenv("PS5LM_DFLASH_P_MIN"); e != nullptr && *e != '\0') {
++            p_min_override = std::clamp((float) atof(e), 0.0f, 0.99f);
++        }
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+@@ -1528,11 +1541,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            ema_acc[seq_id]      = 5.0f;
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+     }
+ 
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (adaptive_enabled && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            // Track EMA of accepted tokens per step (1 target + n_accepted drafts)
++            const float step_len = (float) (1 + (int) n_accepted);
++            ema_acc[seq_id] = 0.75f * ema_acc[seq_id] + 0.25f * step_len;
++        }
++        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
++    }
++
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
+@@ -1602,15 +1625,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            // 0058: 3-bucket adaptive emission cap (N=8 / N=4 / N=2 -> n_emit=7 / 3 / 1) to cut MoE union waste on low-tau Korean prose
++            int32_t max_emit = n_block_tokens - 1;
++            if (adaptive_enabled && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++                const float ema = ema_acc[seq_id];
++                const int32_t bucket = (ema >= 3.0f) ? 7 : ((ema >= 2.0f) ? 3 : 1);
++                max_emit = std::min<int32_t>(max_emit, bucket);
++            }
++            const float eff_p_min = std::max(params.p_min, p_min_override);
++
+             int32_t predecessor = 0;
+-            for (int32_t i = 1; i < n_block_tokens; ++i) {
++            for (int32_t i = 1; i <= max_emit; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                if (eff_p_min > 0.0f || sample) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1618,7 +1650,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                         sum += probs[k];
+                     }
+-                    if (1.0f / sum < params.p_min) {
++                    if (1.0f / sum < eff_p_min) {
+                         break;
+                     }
+                     for (int32_t k = 0; k < top_k; ++k) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2689571..e7a20b6 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16988,10 +16988,14 @@ static bool ggml_backend_vk_graph_zs_snapshot(ggml_backend_t backend, const stru
+ 
+ static void ggml_backend_vk_graph_prerecord(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
++    static const int prerec_max_nodes = []() {
++        const char * e = getenv("GGML_VK_PREREC_MAX_NODES");
++        return (e != nullptr && *e != '\0') ? std::clamp(atoi(e), 64, 8192) : 512;
++    }();
+     if (!ctx->prerec_enabled || !ctx->alt_bank_initialized ||
+         vk_perf_logger_enabled || ctx->device->serialize_submissions ||
+         ctx->device->async_use_transfer_queue || !ctx->device->support_async ||
+-        !cgraph || cgraph->n_nodes <= 0 || cgraph->n_nodes > 512) {
++        !cgraph || cgraph->n_nodes <= 0 || cgraph->n_nodes > prerec_max_nodes) {
+         return;
+     }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 4123314..e6dd793 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -967,9 +967,16 @@ struct llama_moe_cache::impl {
+             }
+             const size_t dev_budget = (size_t) ((double) size*d.split/split_sum);
+ 
++            // 0058: optional dynamic minimum slot floor per group (PS5LM_MOE_MIN_GROUP_SLOTS, e.g. 96 for DFlash2 N=8 + -np 4)
++            int32_t env_min_slots = 0;
++            if (const char * e = getenv("PS5LM_MOE_MIN_GROUP_SLOTS"); e != nullptr && *e != '\0') {
++                env_min_slots = std::clamp(atoi(e), 0, 256);
++            }
++
+             // find highest uniform floor (full ubatch, 16-token, 4-token=32 slots min floor, or 1 token) that fits all groups
+             const int64_t floor_tokens_candidates[] = { max_batch, 16, 4, 1 };
+             int64_t chosen_floor_tokens = 0;
++            int32_t chosen_slot_floor   = 0;
+             size_t  chosen_min_sum      = 0;
+             for (int64_t ft : floor_tokens_candidates) {
+                 size_t min_sum = 0;
+@@ -979,15 +986,36 @@ struct llama_moe_cache::impl {
+                     }
+                     const int32_t n_expert  = g.ref[0]->ne[2];
+                     const int32_t max_slots = (int32_t) g.layers.size()*n_expert;
+-                    const int32_t min_slots = std::min<int32_t>(max_slots, (int32_t) std::min<int64_t>(ft*n_expert_used, n_expert));
++                    const int32_t base_floor = (int32_t) std::min<int64_t>(ft*n_expert_used, n_expert);
++                    const int32_t min_slots = std::min<int32_t>(max_slots, std::max<int32_t>(base_floor, std::min<int32_t>(env_min_slots, n_expert)));
+                     min_sum += alloc_size(g, min_slots);
+                 }
+                 if (min_sum <= dev_budget) {
+                     chosen_floor_tokens = ft;
++                    chosen_slot_floor   = env_min_slots;
+                     chosen_min_sum      = min_sum;
+                     break;
+                 }
+             }
++            if (chosen_floor_tokens == 0 && env_min_slots > 0) {
++                // Budget couldn't fit env_min_slots across all groups: retry gracefully without env floor
++                for (int64_t ft : floor_tokens_candidates) {
++                    size_t min_sum = 0;
++                    for (const group & g : groups) {
++                        if (g.id != (int32_t) id) { continue; }
++                        const int32_t n_expert  = g.ref[0]->ne[2];
++                        const int32_t max_slots = (int32_t) g.layers.size()*n_expert;
++                        const int32_t min_slots = std::min<int32_t>(max_slots, (int32_t) std::min<int64_t>(ft*n_expert_used, n_expert));
++                        min_sum += alloc_size(g, min_slots);
++                    }
++                    if (min_sum <= dev_budget) {
++                        chosen_floor_tokens = ft;
++                        chosen_slot_floor   = 0;
++                        chosen_min_sum      = min_sum;
++                        break;
++                    }
++                }
++            }
+ 
+             if (chosen_floor_tokens > 0) {
+                 for (group & g : groups) {
+@@ -996,7 +1024,8 @@ struct llama_moe_cache::impl {
+                     }
+                     const int32_t n_expert  = g.ref[0]->ne[2];
+                     const int32_t max_slots = (int32_t) g.layers.size()*n_expert;
+-                    g.n_slots = std::min<int32_t>(max_slots, (int32_t) std::min<int64_t>(chosen_floor_tokens*n_expert_used, n_expert));
++                    const int32_t base_floor = (int32_t) std::min<int64_t>(chosen_floor_tokens*n_expert_used, n_expert);
++                    g.n_slots = std::min<int32_t>(max_slots, std::max<int32_t>(base_floor, std::min<int32_t>(chosen_slot_floor, n_expert)));
+                 }
+                 size_t rem_budget = dev_budget - chosen_min_sum;
+                 while (rem_budget > 0) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 89d3a52..f9d8db4 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1459,15 +1459,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+     auto build_shexp_fn = [&]() -> ggml_tensor * {
+         ggml_tensor * ffn_shexp = nullptr;
+         if (layer.ffn_gate_up_shexp != nullptr) {
+-            const int64_t n_ff_s = layer.ffn_gate_up_shexp->ne[1] / 2;
++            // 0058: PS5LM_QWEN4_OPT_CONT=1 uses single-input ggml_swiglu(gate_up) directly,
++            // eliminating 2x ggml_view_2d + 2x ggml_cont per layer (80 CONT dispatches/step, bit-exact!).
++            static const bool opt_cont = []() {
++                const char * e = getenv("PS5LM_QWEN4_OPT_CONT");
++                return e != nullptr && *e != '\0' && atoi(e) != 0;
++            }();
+             ggml_tensor * gate_up = build_lora_mm(layer.ffn_gate_up_shexp, cur); // [2*n_ff_s, nt]
+-            ggml_tensor * gate = ggml_view_2d(ctx0, gate_up, n_ff_s, nt, gate_up->nb[1], 0);
+-            ggml_tensor * up   = ggml_view_2d(ctx0, gate_up, n_ff_s, nt, gate_up->nb[1], ggml_row_size(gate_up->type, n_ff_s));
+-            if (nt != 1) {
+-                gate = ggml_cont(ctx0, gate);
+-                up   = ggml_cont(ctx0, up);
++            ggml_tensor * act = nullptr;
++            if (opt_cont && ggml_is_contiguous(gate_up)) {
++                act = ggml_swiglu(ctx0, gate_up);
++            } else {
++                const int64_t n_ff_s = layer.ffn_gate_up_shexp->ne[1] / 2;
++                ggml_tensor * gate = ggml_view_2d(ctx0, gate_up, n_ff_s, nt, gate_up->nb[1], 0);
++                ggml_tensor * up   = ggml_view_2d(ctx0, gate_up, n_ff_s, nt, gate_up->nb[1], ggml_row_size(gate_up->type, n_ff_s));
++                if (nt != 1) {
++                    gate = ggml_cont(ctx0, gate);
++                    up   = ggml_cont(ctx0, up);
++                }
++                act = ggml_swiglu_split(ctx0, gate, up);
+             }
+-            ggml_tensor * act = ggml_swiglu_split(ctx0, gate, up);
+             ffn_shexp = build_lora_mm(layer.ffn_down_shexp, act, layer.ffn_down_shexp_s);
+         } else {
+             ffn_shexp =
+@@ -1826,7 +1837,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+     }
+ 
+     conv_out = ggml_silu(ctx0, conv_out);
+-    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
++    {
++        static const bool opt_cont_ple = []() {
++            const char * e = getenv("PS5LM_QWEN4_OPT_CONT");
++            return e != nullptr && *e != '\0' && atoi(e) != 0;
++        }();
++        if (!opt_cont_ple || !ggml_is_contiguous(conv_out)) {
++            conv_out = ggml_cont(ctx0, conv_out);
++        }
++    }
++    conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+     cb(conv_out, "ple_conv_out", il);
+ 
+     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
