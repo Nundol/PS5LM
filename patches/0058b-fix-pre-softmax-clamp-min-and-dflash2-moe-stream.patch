@@ -1,0 +1,90 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 718329c..20ad8d1 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3398,7 +3398,10 @@ common_speculative_init_result::common_speculative_init_result(
+         model_path = params.speculative.draft.mparams.path;
+         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+ 
+-        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
++        // 0058b: external dense draft models (e.g. DFlash2) do not have routed MoE experts
++        auto mparams_dft = mparams;
++        mparams_dft.moe_stream = false;
++        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams_dft);
+         if (model_dft == NULL) {
+             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
+             return;
+@@ -3406,7 +3409,9 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+         pimpl->model.reset(model_dft);
+ 
+-        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
++        auto cparams_dft = cparams;
++        cparams_dft.moe_cache_size = 0;
++        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams_dft);
+         if (ctx_dft == nullptr) {
+             LOG_ERR("%s: failed to create MTP context\n", __func__);
+             return;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e7a20b6..8bea114 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -12692,7 +12692,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+     const bool can_pre_softmax_0057 = is_res_0057 &&
+                                       pc.gating_func == GATING_FUNC_SOFTMAX &&
+                                       pc.with_norm != 0u &&
+-                                      pc.clamp_min <= 1e-6f &&
++                                      pc.clamp_min <= 1e-3f &&
+                                       pc.clamp_max >= 1.0f;
+ 
+     if (can_pre_softmax_0057) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+index d6ac208..8425ab0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+@@ -91,14 +91,14 @@ void main() {
+         (has_bias >= 3u) &&
+         (gating_func == GATING_FUNC_SOFTMAX) &&
+         (with_norm != 0u) &&
+-        (clamp_min <= 1e-6f) &&
++        (clamp_min <= 1e-3f) &&
+         (clamp_max >= 1.0f);
+ 
+     const bool skip_early_softmax =
+         (gating_func == GATING_FUNC_SOFTMAX) &&
+         (with_norm != 0u) &&
+         (has_bias == 0u || pre_softmax_0057) &&
+-        (clamp_min <= 1e-6f) &&
++        (clamp_min <= 1e-3f) &&
+         (clamp_max >= 1.0f);
+ 
+     if (!skip_early_softmax && gating_func == GATING_FUNC_SOFTMAX) {
+@@ -511,7 +511,7 @@ void main() {
+         (has_bias >= 3u) &&
+         (gating_func == GATING_FUNC_SOFTMAX) &&
+         (with_norm != 0u) &&
+-        (clamp_min <= 1e-6f) &&
++        (clamp_min <= 1e-3f) &&
+         (clamp_max >= 1.0f);
+ 
+     // 0057 Ultimate Pre-Softmax Path (has_bias==3 sync / has_bias==4 zero-sync):
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 95544f9..e2e8d17 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3155,8 +3155,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+             throw std::runtime_error("the experts left on disk (--moe-stream) are not validated: drop --check-tensors or --moe-stream");
+         }
+         if (ml.n_stream_experts == 0) {
+-            throw std::runtime_error("--moe-stream found no routed expert tensor in host memory: keep the experts in the CPU (--cpu-moe, or an override for ffn_*_exps), "
+-                    "or drop --moe-stream for a model without routed experts");
++            if (hparams.n_expert == 0) {
++                // 0058b: non-MoE model (e.g. dense draft model) — ignore inherited --moe-stream cleanly
++                pimpl->has_stream_experts = false;
++            } else {
++                throw std::runtime_error("--moe-stream found no routed expert tensor in host memory: keep the experts in the CPU (--cpu-moe, or an override for ffn_*_exps), "
++                        "or drop --moe-stream for a model without routed experts");
++            }
+         }
+         for (const auto & it : ml.stream_srcs) {
+             pimpl->stream_bytes += ggml_nbytes(it.first);
