@@ -1,0 +1,1313 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 3987c8e..4d66db4 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1936,6 +1936,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+ 
++        // 0057: decouple GPU MTP draft cap from --spec-draft-n-max so ngram-map-k4v can draft 4+ free tokens
++        const char * mtp_env = getenv("PS5LM_SPEC_MTP_N_MAX");
++        if (mtp_env == nullptr || *mtp_env == '\0') {
++            mtp_env = getenv("PS5LM_MTP_MAX_DRAFT");
++        }
++        if (mtp_env != nullptr && *mtp_env != '\0') {
++            const int mtp_cap = atoi(mtp_env);
++            if (mtp_cap > 0) {
++                this->params.n_max = std::min(this->params.n_max, mtp_cap);
++                this->params.n_min = std::min(this->params.n_min, this->params.n_max);
++            }
++        }
++
+         if (chain_heads) {
+             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index a852fdb..2fb28fd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -538,6 +538,10 @@ struct vk_op_topk_moe_push_constants {
+     float output_bias;
+     uint32_t layer_idx;
+     uint32_t zs_strict_ranks;
++    float core_logit_bias;
++    float tail_logit_bias;
++    uint32_t core_ranks;
++    float zs_margin;
+ };
+ 
+ struct vk_op_add_id_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 3dcea73..d6a27c1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1469,7 +1469,8 @@ struct ggml_backend_vk_context {
+     vk::CommandBuffer zs_snap_cmd;
+     vk::Fence         zs_snap_fence;
+     bool              zs_snap_fence_pending = false;
+-    bool              zs_snap_oom           = false;
++    size_t            zs_snap_oom_min_bytes = std::numeric_limits<size_t>::max();
++    uint32_t          zs_snap_oom_retry_cd  = 0;
+ };
+ 
+ struct ggml_backend_vk_buffer_context {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2d57d23..2689571 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -12669,10 +12669,96 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+                      mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? GATING_FUNC_SQRT_SOFTPLUS :
+                      mode == TOPK_MOE_LATE_SOFTMAX             ? GATING_FUNC_SOFTMAX_WEIGHT :
+                                                                  GATING_FUNC_SOFTMAX;
+-    const bool zero_sync_prune = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
+-                                  std::strncmp(bias->name, "moe_cache.bias_zs-", 18) == 0);
+-    pc.has_bias = zero_sync_prune ? 2 : (has_bias ? 1 : 0);
++    const bool legacy_zs = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
++                            std::strncmp(bias->name, "moe_cache.bias_zs-", 18) == 0);
++    const bool res_zs_main  = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
++                               std::strncmp(bias->name, "moe_cache.res_zs-", 17) == 0);
++    const bool res_zs_draft = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
++                               std::strncmp(bias->name, "moe_cache.res_zs_d-", 19) == 0);
++    const bool res_map_main  = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
++                                std::strncmp(bias->name, "moe_cache.res_map-", 18) == 0);
++    const bool res_map_draft = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM_BIAS &&
++                                std::strncmp(bias->name, "moe_cache.res_map_d-", 20) == 0);
++    const bool is_res_0057 = res_zs_main || res_zs_draft || res_map_main || res_map_draft;
++    const bool is_zs_0057  = res_zs_main || res_zs_draft;
++    const bool is_draft_0057 = res_zs_draft || res_map_draft;
++
+     pc.with_norm = mode == TOPK_MOE_EARLY_SOFTMAX_NORM || has_bias;
++    pc.core_logit_bias = 0.0f;
++    pc.tail_logit_bias = 0.0f;
++    pc.core_ranks      = 2u;
++    pc.zs_margin       = 0.0f;
++
++    const bool can_pre_softmax_0057 = is_res_0057 &&
++                                      pc.gating_func == GATING_FUNC_SOFTMAX &&
++                                      pc.with_norm != 0u &&
++                                      pc.clamp_min <= 1e-6f &&
++                                      pc.clamp_max >= 1.0f;
++
++    if (can_pre_softmax_0057) {
++        struct topk_0057_cfg {
++            float    tail_logit_bias;
++            float    core_logit_bias;
++            float    draft_logit_bias;
++            uint32_t core_ranks;
++            int32_t  bias_start_layer;
++            int32_t  bias_end_layer;
++            float    zs_rollback_margin;
++            bool     zs_cached_topk;
++        };
++        static const topk_0057_cfg cfg = []() {
++            topk_0057_cfg c { 0.0f, 0.0f, 0.0f, 2u, 0, 9999, 0.0f, true };
++            if (const char * e = getenv("PS5LM_MOE_LOGIT_BIAS"); e && *e) {
++                c.tail_logit_bias = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++            if (const char * e = getenv("PS5LM_MOE_CORE_LOGIT_BIAS"); e && *e) {
++                c.core_logit_bias = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++            if (const char * e = getenv("PS5LM_MOE_DRAFT_LOGIT_BIAS"); e && *e) {
++                c.draft_logit_bias = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++            if (const char * e = getenv("PS5LM_MOE_CORE_RANKS"); e && *e) {
++                c.core_ranks = (uint32_t) std::clamp(atoi(e), 0, 16);
++            }
++            if (const char * e = getenv("PS5LM_MOE_BIAS_START_LAYER"); e && *e) {
++                c.bias_start_layer = std::max(0, atoi(e));
++            }
++            if (const char * e = getenv("PS5LM_MOE_BIAS_END_LAYER"); e && *e) {
++                c.bias_end_layer = std::max(0, atoi(e));
++            }
++            if (const char * e = getenv("PS5LM_MOE_ZS_ROLLBACK_MARGIN"); e && *e) {
++                c.zs_rollback_margin = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++            if (const char * e = getenv("PS5LM_MOE_ZS_CACHED_TOPK"); e && *e) {
++                c.zs_cached_topk = (atoi(e) != 0);
++            }
++            return c;
++        }();
++
++        const int32_t il = res_zs_main   ? std::max(0, std::atoi(bias->name + 17)) :
++                           res_zs_draft  ? std::max(0, std::atoi(bias->name + 19)) :
++                           res_map_main  ? std::max(0, std::atoi(bias->name + 18)) :
++                                           std::max(0, std::atoi(bias->name + 20));
++        pc.has_bias  = is_zs_0057 ? 4u : 3u;
++        pc.layer_idx = (uint32_t) il;
++
++        if (is_draft_0057) {
++            pc.core_logit_bias = cfg.draft_logit_bias;
++            pc.tail_logit_bias = cfg.draft_logit_bias;
++            pc.core_ranks      = 0u;
++            pc.zs_margin       = cfg.zs_cached_topk ? 0.0f : -1.0f;
++        } else {
++            const bool in_layer = (il >= cfg.bias_start_layer && il <= cfg.bias_end_layer);
++            pc.core_logit_bias = in_layer ? cfg.core_logit_bias : 0.0f;
++            pc.tail_logit_bias = in_layer ? cfg.tail_logit_bias : 0.0f;
++            pc.core_ranks      = cfg.core_ranks;
++            pc.zs_margin       = cfg.zs_cached_topk ? cfg.zs_rollback_margin : -1.0f;
++        }
++    } else {
++        pc.has_bias = legacy_zs ? 2u : (has_bias ? 1u : 0u);
++        pc.layer_idx = legacy_zs ? (uint32_t) std::max(0, std::atoi(bias->name + 18)) : 0u;
++    }
++
+     if (ctx->fused_topk_moe_scale) {
+         GGML_ASSERT(weights->op == GGML_OP_SCALE);
+         pc.output_scale = ggml_get_op_params_f32(weights, 0);
+@@ -12683,13 +12769,12 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
+     }
+ 
+     vk_subbuffer zs_miss_subbuf = ids_buf;
+-    if (zero_sync_prune && ctx->zs_strict_ranks > 0u && ctx->zs_miss_buf != nullptr) {
+-        pc.layer_idx = (uint32_t) std::max(0, std::atoi(bias->name + 18));
++    const bool bind_zs_miss = (legacy_zs || res_zs_main) && ctx->zs_strict_ranks > 0u && ctx->zs_miss_buf != nullptr;
++    if (bind_zs_miss) {
+         pc.zs_strict_ranks = ctx->zs_strict_ranks;
+         zs_miss_subbuf = vk_subbuffer{ ctx->zs_miss_buf, 0, ctx->zs_miss_buf->size };
+         ctx->zs_miss_touched = true;
+     } else {
+-        pc.layer_idx = 0u;
+         pc.zs_strict_ranks = 0u;
+     }
+ 
+@@ -16761,7 +16846,7 @@ static bool ggml_backend_vk_graph_set_zs_miss_log(ggml_backend_t backend, uint32
+ 
+ static bool ggml_backend_vk_graph_zs_snapshot(ggml_backend_t backend, const struct ggml_zs_snap_region * regions, size_t n_regions, bool restore) {
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+-    if (!ctx || !regions || n_regions == 0 || ctx->zs_snap_oom) {
++    if (!ctx || !regions || n_regions == 0) {
+         return false;
+     }
+ 
+@@ -16784,6 +16869,16 @@ static bool ggml_backend_vk_graph_zs_snapshot(ggml_backend_t backend, const stru
+         return false;
+     }
+ 
++    // 0057: size-aware non-permanent OOM guard — a failed multi-seq 252 MiB alloc never kills 1-seq 63 MiB!
++    if (!restore && total_bytes >= ctx->zs_snap_oom_min_bytes &&
++        (ctx->zs_snap_buf == nullptr || ctx->zs_snap_buf_size < total_bytes)) {
++        if (ctx->zs_snap_oom_retry_cd > 0u) {
++            ctx->zs_snap_oom_retry_cd--;
++            return false;
++        }
++        ctx->zs_snap_oom_min_bytes = std::numeric_limits<size_t>::max(); // allow periodic retry
++    }
++
+     if (ctx->zs_snap_fence_pending && ctx->zs_snap_fence) {
+         VK_CHECK(ctx->device->device.waitForFences({ ctx->zs_snap_fence }, true, UINT64_MAX), "zs_snap_fence", ctx->device);
+         ctx->device->device.resetFences({ ctx->zs_snap_fence });
+@@ -16798,24 +16893,30 @@ static bool ggml_backend_vk_graph_zs_snapshot(ggml_backend_t backend, const stru
+         if (restore) {
+             return false;
+         }
+-        ggml_vk_destroy_buffer(ctx->zs_snap_buf);
+-        ctx->zs_snap_buf_size = 0;
++        // Allocate new buffer BEFORE destroying old buffer so a larger-alloc OOM preserves the smaller working buffer!
++        vk_buffer new_buf = nullptr;
+         try {
+-            ctx->zs_snap_buf = ggml_vk_create_buffer_check(
++            new_buf = ggml_vk_create_buffer_check(
+                 ctx->device,
+                 total_bytes,
+                 vk::MemoryPropertyFlagBits::eDeviceLocal);
+         } catch (const std::exception &) {
+-            ctx->zs_snap_buf = nullptr;
+-            ctx->zs_snap_oom = true;
+-            GGML_LOG_WARN("ggml_vulkan: zs_snapshot alloc %.2f MiB failed (OOM) — falling back to sync APR\n",
+-                (double)total_bytes / (1024.0 * 1024.0));
++            new_buf = nullptr;
++            ctx->zs_snap_oom_min_bytes = std::min(ctx->zs_snap_oom_min_bytes, total_bytes);
++            ctx->zs_snap_oom_retry_cd  = 256u;
++            GGML_LOG_WARN("ggml_vulkan: zs_snapshot alloc %.2f MiB failed (OOM) — preserving %.2f MiB buf, sync fallback for >=%.2f MiB\n",
++                (double)total_bytes / (1024.0 * 1024.0),
++                (double)ctx->zs_snap_buf_size / (1024.0 * 1024.0),
++                (double)ctx->zs_snap_oom_min_bytes / (1024.0 * 1024.0));
+             return false;
+         }
+-        if (!ctx->zs_snap_buf) {
+-            ctx->zs_snap_oom = true;
++        if (!new_buf) {
++            ctx->zs_snap_oom_min_bytes = std::min(ctx->zs_snap_oom_min_bytes, total_bytes);
++            ctx->zs_snap_oom_retry_cd  = 256u;
+             return false;
+         }
++        ggml_vk_destroy_buffer(ctx->zs_snap_buf);
++        ctx->zs_snap_buf      = new_buf;
+         ctx->zs_snap_buf_size = total_bytes;
+     }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+index 8bc6329..d6ac208 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+@@ -28,6 +28,10 @@ layout (push_constant) uniform parameter
+     float output_bias;
+     uint layer_idx;
+     uint zs_strict_ranks;
++    float core_logit_bias;
++    float tail_logit_bias;
++    uint core_ranks;
++    float zs_margin;
+ };
+ 
+ layout(constant_id = 0) const uint WARP_SIZE = 32;
+@@ -81,12 +85,19 @@ void main() {
+ 
+     float prob = logits[row * N_EXPERTS + tid];
+ 
+-    // When early softmax is immediately followed by top-k renormalization without bias,
+-    // the full-512 partition function Z cancels identically (top-k sum >= k/N >> 1e-6).
++    // 0057: has_bias==3 (pre-softmax sync) or has_bias==4 (pre-softmax zero-sync)
++    // skips full-N softmax identically when gating_func==SOFTMAX and with_norm!=0.
++    const bool pre_softmax_0057 =
++        (has_bias >= 3u) &&
++        (gating_func == GATING_FUNC_SOFTMAX) &&
++        (with_norm != 0u) &&
++        (clamp_min <= 1e-6f) &&
++        (clamp_max >= 1.0f);
++
+     const bool skip_early_softmax =
+         (gating_func == GATING_FUNC_SOFTMAX) &&
+         (with_norm != 0u) &&
+-        (has_bias == 0u) &&
++        (has_bias == 0u || pre_softmax_0057) &&
+         (clamp_min <= 1e-6f) &&
+         (clamp_max >= 1.0f);
+ 
+@@ -117,7 +128,9 @@ void main() {
+         }
+     }
+ 
+-    float sel = (has_bias != 0u) ? (prob + bias[tid]) : prob;
++    float sel = pre_softmax_0057
++        ? (prob + ((bias[tid] > 0.5f) ? tail_logit_bias : 0.0f))
++        : ((has_bias != 0u) ? (prob + bias[tid]) : prob);
+     if (isnan(sel)) {
+         sel = -INFINITY;
+     }
+@@ -157,7 +170,9 @@ void main() {
+             const bool is_active = (lane < n_expert_used);
+             float my_w = is_active ? sh_prob[lane] : 0.0f;
+             const uint my_id = is_active ? sh_id[lane] : 0u;
+-            if (has_bias == 2u && is_active && bias[my_id] <= 0.0f) {
++            const bool zs_mode = (has_bias == 2u || has_bias == 4u);
++            const bool my_uncached = (has_bias == 4u) ? (bias[my_id] <= 0.5f) : (bias[my_id] <= 0.0f);
++            if (zs_mode && is_active && my_uncached) {
+                 if (zs_strict_ranks > 0u) {
+                     uint prob_rank = 0u;
+                     for (uint j = 0u; j < n_expert_used; ++j) {
+@@ -177,14 +192,26 @@ void main() {
+                         }
+                     }
+                 }
+-                my_w = 0.0f;
++                my_w = pre_softmax_0057 ? -1e30f : 0.0f;
+             }
+ 
+             if (skip_early_softmax || gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+-                const float w_max = subgroupMax(is_active ? my_w : -INFINITY);
+-                const float e     = is_active ? exp(my_w - w_max) : 0.0f;
+-                const float e_sum = subgroupAdd(e);
+-                my_w = e * (1.0f / e_sum);
++                if (pre_softmax_0057) {
++                    const bool valid = is_active && (my_w > -1e29f);
++                    const float w_max = subgroupMax(valid ? my_w : -3.402823466e+38f);
++                    const float e     = valid ? exp(my_w - w_max) : 0.0f;
++                    const float e_sum = subgroupAdd(e);
++                    if (lane == 0u && e_sum <= 0.0f && has_bias == 4u && zs_strict_ranks > 0u) {
++                        zs_miss_log[2] = 1u;
++                        atomicAdd(zs_miss_log[0], 1u);
++                    }
++                    my_w = (valid && e_sum > 0.0f) ? (e / e_sum) : 0.0f;
++                } else {
++                    const float w_max = subgroupMax(is_active ? my_w : -INFINITY);
++                    const float e     = is_active ? exp(my_w - w_max) : 0.0f;
++                    const float e_sum = subgroupAdd(e);
++                    my_w = e * (1.0f / e_sum);
++                }
+             } else if (with_norm != 0u) {
+                 float wt_sum = subgroupAdd(is_active ? my_w : 0.0f);
+                 wt_sum = clamp(wt_sum, clamp_min, clamp_max);
+@@ -290,7 +317,9 @@ void main() {
+         const float my_s  = is_active ? sh_sel[lane]  : -INFINITY;
+         float       my_w  = is_active ? sh_prob[lane] : 0.0f;
+         const uint  my_id = is_active ? sh_id[lane]   : 0u;
+-        if (has_bias == 2u && is_active && bias[my_id] <= 0.0f) {
++        const bool zs_mode = (has_bias == 2u || has_bias == 4u);
++        const bool my_uncached = (has_bias == 4u) ? (bias[my_id] <= 0.5f) : (bias[my_id] <= 0.0f);
++        if (zs_mode && is_active && my_uncached) {
+             if (zs_strict_ranks > 0u) {
+                 uint prob_rank = 0u;
+                 uint sel_rank  = 0u;
+@@ -315,14 +344,26 @@ void main() {
+                     }
+                 }
+             }
+-            my_w = 0.0f;
++            my_w = pre_softmax_0057 ? -1e30f : 0.0f;
+         }
+ 
+         if (skip_early_softmax || gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
+-            const float w_max = subgroupMax(is_active ? my_w : -INFINITY);
+-            const float e     = is_active ? exp(my_w - w_max) : 0.0f;
+-            const float e_sum = subgroupAdd(e);
+-            my_w = e * (1.0f / e_sum);
++            if (pre_softmax_0057) {
++                const bool valid = is_active && (my_w > -1e29f);
++                const float w_max = subgroupMax(valid ? my_w : -3.402823466e+38f);
++                const float e     = valid ? exp(my_w - w_max) : 0.0f;
++                const float e_sum = subgroupAdd(e);
++                if (lane == 0u && e_sum <= 0.0f && has_bias == 4u && zs_strict_ranks > 0u) {
++                    zs_miss_log[2] = 1u;
++                    atomicAdd(zs_miss_log[0], 1u);
++                }
++                my_w = (valid && e_sum > 0.0f) ? (e / e_sum) : 0.0f;
++            } else {
++                const float w_max = subgroupMax(is_active ? my_w : -INFINITY);
++                const float e     = is_active ? exp(my_w - w_max) : 0.0f;
++                const float e_sum = subgroupAdd(e);
++                my_w = e * (1.0f / e_sum);
++            }
+         } else if (with_norm != 0u) {
+             float wt_sum = subgroupAdd(is_active ? my_w : 0.0f);
+             wt_sum = clamp(wt_sum, clamp_min, clamp_max);
+@@ -372,6 +413,10 @@ layout (push_constant) uniform parameter
+     float output_bias;
+     uint layer_idx;
+     uint zs_strict_ranks;
++    float core_logit_bias;
++    float tail_logit_bias;
++    uint core_ranks;
++    float zs_margin;
+ };
+ 
+ layout(local_size_x_id = 0, local_size_y = 4, local_size_z = 1) in;
+@@ -462,6 +507,254 @@ void main() {
+         probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
+     }
+ 
++    const bool pre_softmax_0057 =
++        (has_bias >= 3u) &&
++        (gating_func == GATING_FUNC_SOFTMAX) &&
++        (with_norm != 0u) &&
++        (clamp_min <= 1e-6f) &&
++        (clamp_max >= 1.0f);
++
++    // 0057 Ultimate Pre-Softmax Path (has_bias==3 sync / has_bias==4 zero-sync):
++    // - bias[] carries pure residency (1.0 = cached in VRAM, 0.0 = uncached)
++    // - Rank-Aware: core_ranks protected with core_logit_bias (default 0.0), tail uses tail_logit_bias
++    // - Final Top-K weights use 100% unbiased raw-logit Softmax (mathematically exact for norm_topk_prob=true)
++    // - Zero-Sync (has_bias==4): executes Cached-Top-K (when zs_margin >= 0) with NaN-proof finite sentinel,
++    //   then audits TRUE unbiased top zs_strict_ranks against residency & optional rollback margin.
++    if (pre_softmax_0057) {
++        bool resident[experts_per_thread];
++        bool excluded[experts_per_thread];
++        [[unroll]]
++        for (int i = 0; i < experts_per_thread; i++) {
++            resident[i] = false;
++            excluded[i] = true;
++        }
++        [[unroll]]
++        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
++            const uint expert = i + lane;
++            const uint slot_i = i / WARP_SIZE;
++            if (n_experts % WARP_SIZE == 0 || expert < n_experts) {
++                resident[slot_i] = (bias[bias_offset + expert] > 0.5f);
++                excluded[slot_i] = false;
++            }
++        }
++
++        const bool cached_only = (has_bias == 4u) && (zs_margin >= 0.0f);
++        float output_weights[experts_per_thread];
++        [[unroll]]
++        for (int i = 0; i < experts_per_thread; i++) {
++            output_weights[i] = -1e30f;
++        }
++
++        uint  n_valid        = 0u;
++        float min_cached_raw = 3.402823466e+38f;
++
++        for (uint k = 0u; k < n_expert_used; k++) {
++            const float b_eff = (k < core_ranks) ? core_logit_bias : tail_logit_bias;
++
++            bool  max_found  = false;
++            float max_val    = -1e30f;
++            float max_val_s  = -INFINITY;
++            uint  max_expert = 0xFFFFFFFFu;
++
++            [[unroll]]
++            for (uint i = 0; i < n_experts; i += WARP_SIZE) {
++                const uint slot_i = i / WARP_SIZE;
++                if (!excluded[slot_i] && (!cached_only || resident[slot_i])) {
++                    const uint  expert = i + lane;
++                    const float raw    = probs[slot_i];
++                    const float sel_v  = raw + (resident[slot_i] ? b_eff : 0.0f);
++                    if (!isnan(sel_v) && (!max_found || sel_v > max_val_s || (sel_v == max_val_s && expert < max_expert))) {
++                        max_found  = true;
++                        max_val    = raw;
++                        max_val_s  = sel_v;
++                        max_expert = expert;
++                    }
++                }
++            }
++
++            [[unroll]]
++            for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
++                const uint  vf_u   = subgroupShuffleXor(max_found ? 1u : 0u, mask);
++                const bool  vf     = (vf_u != 0u);
++                const float val    = subgroupShuffleXor(max_val, mask);
++                const float val_s  = subgroupShuffleXor(max_val_s, mask);
++                const uint  expert = subgroupShuffleXor(max_expert, mask);
++                if (vf && (!max_found || val_s > max_val_s || (val_s == max_val_s && expert < max_expert))) {
++                    max_found  = true;
++                    max_val    = val;
++                    max_val_s  = val_s;
++                    max_expert = expert;
++                }
++            }
++
++            if (!max_found) {
++                if (lane == 0u) {
++                    ids[ids_offset + k] = 0u;
++                }
++                continue;
++            }
++
++            const bool is_cached_pick = (has_bias == 3u) || (bias[bias_offset + max_expert] > 0.5f);
++            if (is_cached_pick) {
++                n_valid++;
++                min_cached_raw = min(min_cached_raw, max_val);
++            }
++
++            if ((k & (WARP_SIZE - 1u)) == lane) {
++                const uint oslot = k / WARP_SIZE;
++                [[unroll]]
++                for (int i = 0; i < experts_per_thread; i++) {
++                    if (uint(i) == oslot) {
++                        output_weights[i] = is_cached_pick ? max_val : -1e30f;
++                    }
++                }
++            }
++
++            if ((max_expert & (WARP_SIZE - 1u)) == lane) {
++                const uint sslot = max_expert / WARP_SIZE;
++                [[unroll]]
++                for (int i = 0; i < experts_per_thread; i++) {
++                    if (uint(i) == sslot) {
++                        excluded[i] = true;
++                    }
++                }
++                ids[ids_offset + k] = max_expert;
++            }
++        }
++
++        // NaN-proof unbiased Softmax over valid selected experts
++        float w_max = -3.402823466e+38f;
++        [[unroll]]
++        for (int i = 0; i < experts_per_thread; i++) {
++            const uint idx = lane + uint(i) * WARP_SIZE;
++            if (idx < n_expert_used && output_weights[i] > -1e29f) {
++                w_max = max(w_max, output_weights[i]);
++            }
++        }
++        w_max = subgroupMax(w_max);
++
++        float w_sum = 0.0f;
++        [[unroll]]
++        for (int i = 0; i < experts_per_thread; i++) {
++            const uint idx = lane + uint(i) * WARP_SIZE;
++            if (idx < n_expert_used && output_weights[i] > -1e29f) {
++                const float e = exp(output_weights[i] - w_max);
++                output_weights[i] = e;
++                w_sum += e;
++            } else {
++                output_weights[i] = 0.0f;
++            }
++        }
++        w_sum = subgroupAdd(w_sum);
++
++        if (w_sum > 0.0f) {
++            const float inv_sum = 1.0f / w_sum;
++            [[unroll]]
++            for (int i = 0; i < experts_per_thread; i++) {
++                const uint idx = lane + uint(i) * WARP_SIZE;
++                if (idx < n_expert_used) {
++                    output_weights[i] *= inv_sum;
++                }
++            }
++        } else if (lane == 0u && has_bias == 4u && zs_strict_ranks > 0u) {
++            zs_miss_log[2] = 1u;
++            atomicAdd(zs_miss_log[0], 1u);
++        }
++
++        // True unbiased strict-rank audit for Zero-Sync (never fooled by tail_logit_bias)
++        if (has_bias == 4u && zs_strict_ranks > 0u) {
++            bool audit_excl[experts_per_thread];
++            [[unroll]]
++            for (int i = 0; i < experts_per_thread; i++) {
++                audit_excl[i] = true;
++            }
++            [[unroll]]
++            for (uint i = 0; i < n_experts; i += WARP_SIZE) {
++                const uint expert = i + lane;
++                if (n_experts % WARP_SIZE == 0 || expert < n_experts) {
++                    audit_excl[i / WARP_SIZE] = false;
++                }
++            }
++
++            const uint n_strict = min(zs_strict_ranks, n_expert_used);
++            for (uint r = 0u; r < n_strict; ++r) {
++                bool  a_found  = false;
++                float a_val    = -1e30f;
++                float a_val_s  = -INFINITY;
++                uint  a_expert = 0xFFFFFFFFu;
++
++                [[unroll]]
++                for (uint i = 0; i < n_experts; i += WARP_SIZE) {
++                    const uint slot_i = i / WARP_SIZE;
++                    if (!audit_excl[slot_i]) {
++                        const uint  expert = i + lane;
++                        const float raw    = probs[slot_i];
++                        const float sel_v  = raw + (resident[slot_i] ? core_logit_bias : 0.0f);
++                        if (!isnan(sel_v) && (!a_found || sel_v > a_val_s || (sel_v == a_val_s && expert < a_expert))) {
++                            a_found  = true;
++                            a_val    = raw;
++                            a_val_s  = sel_v;
++                            a_expert = expert;
++                        }
++                    }
++                }
++
++                [[unroll]]
++                for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
++                    const uint  vf_u   = subgroupShuffleXor(a_found ? 1u : 0u, mask);
++                    const bool  vf     = (vf_u != 0u);
++                    const float val    = subgroupShuffleXor(a_val, mask);
++                    const float val_s  = subgroupShuffleXor(a_val_s, mask);
++                    const uint  expert = subgroupShuffleXor(a_expert, mask);
++                    if (vf && (!a_found || val_s > a_val_s || (val_s == a_val_s && expert < a_expert))) {
++                        a_found  = true;
++                        a_val    = val;
++                        a_val_s  = val_s;
++                        a_expert = expert;
++                    }
++                }
++
++                if (!a_found) {
++                    break;
++                }
++
++                if ((a_expert & (WARP_SIZE - 1u)) == lane) {
++                    const uint aslot = a_expert / WARP_SIZE;
++                    [[unroll]]
++                    for (int i = 0; i < experts_per_thread; i++) {
++                        if (uint(i) == aslot) {
++                            audit_excl[i] = true;
++                        }
++                    }
++                }
++
++                const bool r_cached = (bias[bias_offset + a_expert] > 0.5f);
++                if (lane == 0u && !r_cached) {
++                    const float eff_margin = (zs_margin > 0.0f) ? ((r == 0u) ? (zs_margin * 0.7f) : zs_margin) : 0.0f;
++                    const bool need_rb = (n_valid < n_expert_used) || (zs_margin <= 0.0f) || ((a_val - min_cached_raw) > eff_margin);
++                    if (need_rb) {
++                        const uint slot = atomicAdd(zs_miss_log[0], 1u);
++                        atomicMin(zs_miss_log[1], row);
++                        if (slot < 256u) {
++                            zs_miss_log[4u + slot] = ((r & 0xFu) << 28) | ((layer_idx & 0xFFFu) << 16) | (a_expert & 0xFFFFu);
++                        } else {
++                            zs_miss_log[2] = 1u;
++                        }
++                    }
++                }
++            }
++        }
++
++        [[unroll]]
++        for (uint i = 0; i < experts_per_thread; ++i) {
++            const uint idx = i * WARP_SIZE + lane;
++            if (idx < n_expert_used) {
++                weights[weights_offset + idx] = output_scale * output_weights[i] + output_bias;
++            }
++        }
++        return;
++    }
++
+     const bool skip_early_softmax =
+         (gating_func == GATING_FUNC_SOFTMAX) && (with_norm != 0) && (has_bias == 0) &&
+         (clamp_min <= 1e-6f) && (clamp_max >= 1.0f);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ccb4f02..8e2077a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2555,11 +2555,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_status status;
+ 
+         const llm_graph_result * res = nullptr;
+-        const bool zs_lossless_try = (moe_cache != nullptr) &&
++        const bool zs_seq_ok = (moe_cache != nullptr) &&
++            (ubatch.n_seqs > 0) &&
++            (ubatch.n_seqs <= moe_cache->get_zs_max_seqs());
++        const bool zs_lossless_try = zs_seq_ok &&
+             moe_cache->is_zero_sync_lossless_configured() &&
+             moe_cache->is_zero_sync_active(ubatch.n_tokens);
+         if (!zs_lossless_try) {
++            if (zs_seq_ok && moe_cache->is_zs_in_cooldown() && ubatch.n_tokens <= moe_cache->get_zs_max_tokens()) {
++                moe_cache->record_zs_cooldown_tick();
++            }
++            const bool need_force_sync = (moe_cache != nullptr) && !zs_seq_ok &&
++                moe_cache->is_zero_sync_lossless_configured() &&
++                moe_cache->is_zero_sync_active(ubatch.n_tokens);
++            if (need_force_sync) {
++                moe_cache->set_zero_sync_force_sync(true);
++            }
+             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++            if (need_force_sync) {
++                moe_cache->set_zero_sync_force_sync(false);
++            }
+         } else {
+             auto * mem_hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+             auto * mem_hyb     = mem_hyb_idx ? static_cast<llama_memory_hybrid *>(mem_hyb_idx)
+@@ -2572,12 +2587,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             std::vector<ggml_zs_snap_region> snap_regions;
+             bool snap_ok = true;
+             if (has_recr) {
++                const int64_t t_snap0 = ggml_time_us();
+                 recr_undo = mem_recr->save_zs_undo();
+                 snap_ok = mem_recr->collect_zs_snap_regions(ubatch, moe_cache->get_zs_max_seqs(), snap_regions) &&
+                           moe_cache->zs_snapshot(snap_regions.data(), snap_regions.size(), /*restore=*/false);
++                if (snap_ok) {
++                    moe_cache->record_zs_snap_us(ggml_time_us() - t_snap0);
++                }
+             }
+ 
+             if (!snap_ok) {
++                moe_cache->release_zs_pins();
+                 moe_cache->set_zero_sync_force_sync(true);
+                 res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+                 moe_cache->set_zero_sync_force_sync(false);
+@@ -2598,10 +2618,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     }
+                 }
+ 
+-                constexpr int max_zs_attempts = 4; // attempts 0..2: zero-sync retry after APR admit; attempt 3: guaranteed sync APR fallback
++                // 0057: hard cap max_zs_retries=1 (attempt 0: pass 1, attempt 1: retry after APR admit, attempt 2: guaranteed sync fallback)
++                constexpr int max_zs_attempts = 3;
+                 for (int zs_attempt = 0; zs_attempt < max_zs_attempts; ++zs_attempt) {
+                     const bool force_sync = (zs_attempt == max_zs_attempts - 1);
+                     if (force_sync) {
++                        moe_cache->release_zs_pins();
+                         moe_cache->set_zero_sync_force_sync(true);
+                     }
+                     res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+@@ -2620,8 +2642,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+                     // Wait on the GPU fence (same fence that output access will wait on -> 0 extra sync on hit steps)
+                     ggml_backend_sched_synchronize(sched.get());
+-                    const uint32_t miss_cnt = last_ubatch_zs_miss_ptr[0];
+-                    if (miss_cnt == 0u) {
++                    const uint32_t miss_cnt  = last_ubatch_zs_miss_ptr[0];
++                    const uint32_t miss_ovfl = last_ubatch_zs_miss_ptr[2];
++                    if (miss_cnt == 0u && miss_ovfl == 0u) {
+                         moe_cache->record_zs_step(zs_attempt == 0, false);
+                         break;
+                     }
+@@ -2631,6 +2654,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     const size_t n_admitted = moe_cache->admit_missed_experts_sync(last_ubatch_zs_miss_ptr, overflow);
+ 
+                     if (has_recr) {
++                        const int64_t t_rest0 = ggml_time_us();
+                         mem_recr->restore_zs_undo(recr_undo);
+                         if (!moe_cache->zs_snapshot(snap_regions.data(), snap_regions.size(), /*restore=*/true)) {
+                             LLAMA_LOG_ERROR("%s: zs_snapshot restore failed on retry\n", __func__);
+@@ -2638,6 +2662,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                             res = nullptr;
+                             break;
+                         }
++                        moe_cache->record_zs_snap_us(ggml_time_us() - t_rest0);
+                     }
+                     if (mem_hyb_idx != nullptr) {
+                         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+@@ -2653,7 +2678,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                         }
+                     }
+ 
+-                    if (overflow || n_admitted == 0) {
++                    if (overflow || miss_ovfl != 0u || n_admitted == 0) {
++                        moe_cache->release_zs_pins();
+                         zs_attempt = max_zs_attempts - 2; // next iteration forces synchronous APR path
+                     }
+                 }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index a6ddda2..4123314 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -58,9 +58,12 @@ struct moe_cache_lru {
+ 
+     std::vector<uint32_t> seen;     // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
+     std::vector<uint32_t> seen_cnt; // [n_expert] multiplicity of expert e in the current plan()
++    std::vector<float>    seen_wt;  // [n_expert] 0057: rank-weighted CRF increment when use_freq_evict is enabled
+     uint32_t seen_gen = 0;
+     std::vector<uint32_t> zs_pin_gen; // [n_slots] 0056b: prevents cross-layer eviction within one retry admission batch
+     uint32_t zs_cur_gen = 0;
++    bool     use_freq_evict = false;  // 0057: PS5LM_MOE_CACHE_POLICY=lfu
++    int32_t  core_ranks     = 2;      // 0057: ranks [0..core_ranks-1] protected with higher CRF weight
+     std::vector<int32_t> uniq;  // the distinct selected experts
+     std::vector<int32_t> misses;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+@@ -103,6 +106,7 @@ struct moe_cache_lru {
+         clock.assign(n_layer, 0);
+         seen.assign(n_expert, 0);
+         seen_cnt.assign(n_expert, 0);
++        seen_wt.assign(n_expert, 0.0f);
+         zs_pin_gen.assign(n_slots, 0);
+         zs_cur_gen = 0;
+     }
+@@ -208,28 +212,67 @@ struct moe_cache_lru {
+         return -1;
+     }
+ 
+-    int32_t victim(int32_t il) const {
++    // 0057: crash-safe victim selection returning -1 if all slots are pinned/selected.
++    // When use_freq_evict is enabled, scans up to W=12 unpinned slots per class for scan-resistant LFU eviction.
++    int32_t victim_try(int32_t il) const {
+         int32_t res = -1;
+         double res_score = -1.0;
+-        for (int c = 0; c < n_class; ++c) {
+-            const int32_t s = candidate(c, il);
+-            if (s < 0) {
+-                continue;
+-            }
+-            const int32_t key = key_of[s];
+-            if (key < 0) {
+-                return s; // unused slot
+-            }
+-            if (c == 0 && transient[s]) {
+-                return s; // transient prefill slot, recycle before evicting warm decode experts
++        if (!use_freq_evict) {
++            for (int c = 0; c < n_class; ++c) {
++                const int32_t s = candidate(c, il);
++                if (s < 0) {
++                    continue;
++                }
++                const int32_t key = key_of[s];
++                if (key < 0) {
++                    return s; // unused slot
++                }
++                if (c == 0 && transient[s]) {
++                    return s; // transient prefill slot, recycle before evicting warm decode experts
++                }
++                const int64_t age   = clock[key_layer(key)] - last_use[key];
++                const double  score = std::ldexp((double) age, -c); // age/2^class
++                if (score > res_score) {
++                    res       = s;
++                    res_score = score;
++                }
+             }
+-            const int64_t age   = clock[key_layer(key)] - last_use[key];
+-            const double  score = std::ldexp((double) age, -c); // age/2^class
+-            if (score > res_score) {
+-                res       = s;
+-                res_score = score;
++            return res;
++        }
++
++        constexpr int32_t scan_w = 12;
++        for (int c = 0; c < n_class; ++c) {
++            int32_t checked = 0;
++            for (int32_t s = head[c]; s >= 0 && checked < scan_w; s = next[s]) {
++                if (zs_cur_gen != 0 && zs_pin_gen[s] == zs_cur_gen) {
++                    continue;
++                }
++                const int32_t key = key_of[s];
++                if (is_selected(il, key)) {
++                    continue;
++                }
++                checked++;
++                if (key < 0) {
++                    return s; // unused slot
++                }
++                if (c == 0 && transient[s]) {
++                    return s; // transient prefill/probation slot
++                }
++                const int32_t kil   = key_layer(key);
++                const int64_t age   = std::max<int64_t>(1, clock[kil] - last_use[key]);
++                const double  dcrf  = std::max(0.25, (double) decayed_crf(kil, key));
++                const double  score = (double) age / dcrf;
++                if (score > res_score) {
++                    res       = s;
++                    res_score = score;
++                }
+             }
+         }
++        return res;
++    }
++
++    int32_t victim(int32_t il) const {
++        const int32_t res = victim_try(il);
+         if (res < 0) {
+             GGML_ABORT("no MoE cache victim");
+         }
+@@ -262,12 +305,17 @@ struct moe_cache_lru {
+                 continue; // tail-cold skipped expert
+             }
+             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
++            const float wt = use_freq_evict
++                ? (((n_used > 0) && ((int32_t)(i % (size_t)n_used) < core_ranks)) ? 3.0f : 0.75f)
++                : 1.0f;
+             if (seen[ids[i]] != seen_gen) {
+                 seen[ids[i]]     = seen_gen;
+                 seen_cnt[ids[i]] = 1;
++                seen_wt[ids[i]]  = wt;
+                 uniq.push_back(ids[i]);
+             } else {
+                 seen_cnt[ids[i]]++;
++                seen_wt[ids[i]] += wt;
+             }
+         }
+         if (uniq.size() > (size_t) n_slots) {
+@@ -285,7 +333,7 @@ struct moe_cache_lru {
+         for (int32_t e : uniq) {
+             const int32_t key = make_key(il, e);
+             if (!is_prefill) {
+-                use(il, key, (float) seen_cnt[e]);
++                use(il, key, use_freq_evict ? seen_wt[e] : (float) seen_cnt[e]);
+             }
+             if (slots[e] < n_slots) {
+                 if (!is_prefill) {
+@@ -655,19 +703,35 @@ struct llama_moe_cache::impl {
+     uint64_t stats_skipped_exp = 0;
+     uint64_t stats_skip_zero_layers = 0;
+ 
+-    // 0054/0056c: GPU-side 1-graph zero-sync decode (mode 1=0054 lossy, mode 2=0056c lossless GPU-snapshot rollback+APR)
++    // 0054/0056c/0057: GPU-side 1-graph zero-sync decode + Pre-Softmax residency routing + Adaptive Hysteresis + Profile
+     int32_t      gpu_zero_sync_mode = 0;
+     bool         gpu_zero_sync      = false;
+     uint32_t     zs_strict_ranks    = 0;
+-    uint32_t     zs_max_seqs        = 2;
++    uint32_t     zs_max_seqs        = 1;
++    int64_t      zs_max_tokens      = 8;
+     bool         zs_force_sync      = false;
+     int32_t      zero_sync_fill_pct = 85;
+     mutable bool zero_sync_logged   = false;
++    float        logit_bias         = 0.0f;
++    float        core_logit_bias    = 0.0f;
++    int32_t      core_ranks         = 2;
++    bool         use_residency_mode = false;
++    bool         use_freq_evict     = false;
++    int32_t      zs_hyst_max_retry_pct = 0;  // 0 = disabled; >0 = pause ZS when actual retry rate > pct (N_probe=8)
++    int32_t      zs_hyst_cooldown   = 20;
++    int32_t      zs_cooldown_left   = 0;
++    int32_t      zs_hyst_samples    = 0;
++    int32_t      zs_hyst_retries    = 0;
++    bool         profile_enabled    = false;
+     uint64_t     zs_steps           = 0;
+     uint64_t     zs_hit_steps       = 0;
+     uint64_t     zs_retry_steps     = 0;
+     uint64_t     zs_sync_fallbacks  = 0;
+     uint64_t     zs_admitted_exp    = 0;
++    uint64_t     zs_r0_misses       = 0;
++    uint64_t     zs_r1_misses       = 0;
++    int64_t      zs_snap_us_sum     = 0;
++    int64_t      zs_admit_us_sum    = 0;
+ 
+     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
+     FILE * trace = nullptr;
+@@ -732,6 +796,40 @@ struct llama_moe_cache::impl {
+         if (const char * e = getenv("PS5LM_MOE_OPT_MAX_TOKENS"); e != nullptr && *e != '\0') {
+             opt_max_tok = std::clamp<int64_t>(atoll(e), 1, 32);
+         }
++        zs_max_tokens = opt_max_tok;
++        if (const char * e = getenv("PS5LM_ZS_MAX_TOKENS"); e != nullptr && *e != '\0') {
++            zs_max_tokens = std::clamp<int64_t>(atoll(e), 1, 32);
++        }
++        if (only_mtp) {
++            if (const char * e = getenv("PS5LM_MOE_DRAFT_LOGIT_BIAS"); e != nullptr && *e != '\0') {
++                logit_bias = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++        } else {
++            if (const char * e = getenv("PS5LM_MOE_LOGIT_BIAS"); e != nullptr && *e != '\0') {
++                logit_bias = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++            if (const char * e = getenv("PS5LM_MOE_CORE_LOGIT_BIAS"); e != nullptr && *e != '\0') {
++                core_logit_bias = std::clamp((float) atof(e), 0.0f, 4.0f);
++            }
++            if (const char * e = getenv("PS5LM_MOE_CORE_RANKS"); e != nullptr && *e != '\0') {
++                core_ranks = std::clamp(atoi(e), 0, (int) n_expert_used);
++            }
++        }
++        if (const char * e = getenv("PS5LM_MOE_CACHE_POLICY"); e != nullptr && *e != '\0') {
++            use_freq_evict = (std::strcmp(e, "lfu") == 0 || std::strcmp(e, "slru") == 0 || std::strcmp(e, "freq") == 0);
++        }
++        if (const char * e = getenv("PS5LM_ZS_HYST_MAX_RETRY_PCT"); e != nullptr && *e != '\0') {
++            zs_hyst_max_retry_pct = std::clamp(atoi(e), 0, 99);
++        } else if (const char * e2 = getenv("PS5LM_ZS_HYST_MIN_HIT"); e2 != nullptr && *e2 != '\0') {
++            const int mh = std::clamp(atoi(e2), 1, 99);
++            zs_hyst_max_retry_pct = 100 - mh;
++        }
++        if (const char * e = getenv("PS5LM_ZS_HYST_COOLDOWN"); e != nullptr && *e != '\0') {
++            zs_hyst_cooldown = std::clamp(atoi(e), 4, 256);
++        }
++        if (const char * e = getenv("PS5LM_PROFILE"); e != nullptr && *e != '\0') {
++            profile_enabled = (atoi(e) != 0);
++        }
+         if (const char * e = getenv("PS5LM_MOE_GPU_ZERO_SYNC"); e != nullptr && *e != '\0') {
+             gpu_zero_sync_mode = std::clamp(atoi(e), 0, 2);
+             gpu_zero_sync = (gpu_zero_sync_mode > 0);
+@@ -745,17 +843,28 @@ struct llama_moe_cache::impl {
+         if (gpu_zero_sync_mode == 2) {
+             zero_sync_fill_pct = 20;
+             zs_strict_ranks = (uint32_t) std::min<int32_t>(2, n_expert_used);
+-            if (const char * e = getenv("PS5LM_MOE_ZERO_SYNC_STRICT_RANKS"); e != nullptr && *e != '\0') {
+-                const int v = atoi(e);
++            const char * es = getenv("PS5LM_MOE_ZERO_SYNC_STRICT_RANKS");
++            if (es == nullptr || *es == '\0') {
++                es = getenv("PS5LM_MOE_ZS_STRICT_RANKS");
++            }
++            if (es != nullptr && *es != '\0') {
++                const int v = atoi(es);
+                 zs_strict_ranks = (v <= 0) ? (uint32_t) n_expert_used : (uint32_t) std::clamp(v, 1, n_expert_used);
+             }
+-            if (const char * e = getenv("PS5LM_MOE_ZS_MAX_SEQS"); e != nullptr && *e != '\0') {
+-                zs_max_seqs = (uint32_t) std::clamp(atoi(e), 1, 4);
++            const char * em = getenv("PS5LM_MOE_ZS_MAX_SEQS");
++            if (em == nullptr || *em == '\0') {
++                em = getenv("ZS_MAX_SEQS");
++            }
++            if (em != nullptr && *em != '\0') {
++                zs_max_seqs = (uint32_t) std::clamp(atoi(em), 1, 4);
+             }
+         }
+         if (const char * e = getenv("PS5LM_MOE_ZERO_SYNC_FILL_PCT"); e != nullptr && *e != '\0') {
+             zero_sync_fill_pct = std::clamp(atoi(e), 10, 100);
+         }
++        // 0057: use separated residency map (1.0=cached, 0.0=uncached) whenever pre-softmax logit bias is set,
++        // or when GPU zero-sync is active without legacy post-softmax cache_bias.
++        use_residency_mode = (logit_bias > 0.0f || core_logit_bias > 0.0f || (gpu_zero_sync && cache_bias <= 0.0f));
+ 
+         // deterministically split total --moe-cache-size between main layers and MTP layers when MTP experts exist
+         size = compute_mtp_budget_split(size, only_mtp);
+@@ -858,8 +967,8 @@ struct llama_moe_cache::impl {
+             }
+             const size_t dev_budget = (size_t) ((double) size*d.split/split_sum);
+ 
+-            // find highest uniform floor (full ubatch, 16-token ubatch, or 1 token) that fits all groups on this device
+-            const int64_t floor_tokens_candidates[] = { max_batch, 16, 1 };
++            // find highest uniform floor (full ubatch, 16-token, 4-token=32 slots min floor, or 1 token) that fits all groups
++            const int64_t floor_tokens_candidates[] = { max_batch, 16, 4, 1 };
+             int64_t chosen_floor_tokens = 0;
+             size_t  chosen_min_sum      = 0;
+             for (int64_t ft : floor_tokens_candidates) {
+@@ -975,7 +1084,9 @@ struct llama_moe_cache::impl {
+                 continue;
+             }
+             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+-            const bool need_bias = (cache_bias > 0.0f) || gpu_zero_sync;
++            g.lru.use_freq_evict = use_freq_evict;
++            g.lru.core_ranks     = core_ranks;
++            const bool need_bias = (cache_bias > 0.0f) || (logit_bias > 0.0f) || (core_logit_bias > 0.0f) || gpu_zero_sync;
+             const size_t extra_per_layer = (need_bias ? 1 : 0) + (gpu_zero_sync ? 2 : 0);
+             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + extra_per_layer * g.layers.size();
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+@@ -1036,13 +1147,21 @@ struct llama_moe_cache::impl {
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+                 }
+-                if (cache_bias > 0.0f || gpu_zero_sync) {
++                if (cache_bias > 0.0f || logit_bias > 0.0f || core_logit_bias > 0.0f || gpu_zero_sync) {
+                     l.bias_map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
+-                    ggml_format_name(l.bias_map, "moe_cache.bias_map-%d", il);
++                    if (use_residency_mode) {
++                        ggml_format_name(l.bias_map, is_mtp_cache ? "moe_cache.res_map_d-%d" : "moe_cache.res_map-%d", il);
++                    } else {
++                        ggml_format_name(l.bias_map, "moe_cache.bias_map-%d", il);
++                    }
+                 }
+                 if (gpu_zero_sync) {
+                     l.bias_map_zs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
+-                    ggml_format_name(l.bias_map_zs, "moe_cache.bias_zs-%d", il);
++                    if (use_residency_mode) {
++                        ggml_format_name(l.bias_map_zs, is_mtp_cache ? "moe_cache.res_zs_d-%d" : "moe_cache.res_zs-%d", il);
++                    } else {
++                        ggml_format_name(l.bias_map_zs, "moe_cache.bias_zs-%d", il);
++                    }
+                     l.slot_map_dev = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                     ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
+                 }
+@@ -1126,12 +1245,13 @@ struct llama_moe_cache::impl {
+                 if (any_bank && all_mapped) {
+                     d.direct_vram = true;
+                     d.staging_size = 0;
+-                    if (cache_bias > 0.0f || gpu_zero_sync) {
++                    if (cache_bias > 0.0f || logit_bias > 0.0f || core_logit_bias > 0.0f || gpu_zero_sync) {
+                         for (group & g : groups) {
+                             if (g.id != (int32_t) id || g.n_slots == 0) {
+                                 continue;
+                             }
+-                            g.lru.bias_val = (cache_bias > 0.0f) ? cache_bias : 1e-7f;
++                            // 0057: pure residency (1.0f) when use_residency_mode is active; legacy bias float otherwise
++                            g.lru.bias_val = use_residency_mode ? 1.0f : ((cache_bias > 0.0f) ? cache_bias : 1e-7f);
+                             for (int32_t il : g.layers) {
+                                 if (layers[il].bias_map != nullptr) {
+                                     float * bp = (float *) ggml_backend_tensor_host_ptr(layers[il].bias_map);
+@@ -1245,9 +1365,11 @@ struct llama_moe_cache::impl {
+             for (const device & d : devices) {
+                 any_direct |= d.direct_vram;
+             }
+-            if (cache_bias > 0.0f || skip_weight > 0.0f || gpu_zero_sync) {
+-                LLAMA_LOG_INFO("%s: %s routing opt (0053/0054/0056b): cache_bias=%.3f, skip_weight=%.3f (min_keep=%d, max_skip=%d, max_tok=%lld, direct_vram=%d, gpu_zero_sync=%d, strict_ranks=%u, fill_pct=%d)\n",
+-                    __func__, is_mtp_cache ? "MTP" : "main", cache_bias, skip_weight, skip_min_keep, skip_max_skip, (long long) opt_max_tok, any_direct ? 1 : 0, gpu_zero_sync_mode, zs_strict_ranks, zero_sync_fill_pct);
++            if (cache_bias > 0.0f || logit_bias > 0.0f || core_logit_bias > 0.0f || skip_weight > 0.0f || gpu_zero_sync || use_freq_evict) {
++                LLAMA_LOG_INFO("%s: %s routing opt (0057): res_mode=%d, logit_bias=%.3f (core=%.3f, core_ranks=%d), legacy_bias=%.3f, skip=%.3f, policy=%s, zs_mode=%d (strict=%u, max_seqs=%u, max_tok=%lld, hyst=%d%%/%d), profile=%d\n",
++                    __func__, is_mtp_cache ? "MTP" : "main", use_residency_mode ? 1 : 0, logit_bias, core_logit_bias, core_ranks, cache_bias, skip_weight,
++                    use_freq_evict ? "lfu" : "lru", gpu_zero_sync_mode, zs_strict_ranks, zs_max_seqs, (long long) zs_max_tokens,
++                    zs_hyst_max_retry_pct, zs_hyst_cooldown, profile_enabled ? 1 : 0);
+             }
+             if (any_direct) {
+                 apr_overlap_gpu = true;
+@@ -3135,7 +3257,8 @@ bool llama_moe_cache::overlap_enabled() const {
+ }
+ 
+ bool llama_moe_cache::is_zero_sync_active(int64_t n_tokens) const {
+-    if (!pimpl->gpu_zero_sync || pimpl->zs_force_sync || n_tokens <= 0 || n_tokens > pimpl->opt_max_tok ||
++    if (!pimpl->gpu_zero_sync || pimpl->zs_force_sync || pimpl->zs_cooldown_left > 0 ||
++        n_tokens <= 0 || n_tokens > pimpl->zs_max_tokens ||
+         pimpl->n_zero != 0 || pimpl->groups.empty()) {
+         return false;
+     }
+@@ -3184,10 +3307,40 @@ uint32_t llama_moe_cache::get_zs_max_seqs() const {
+     return pimpl->zs_max_seqs;
+ }
+ 
++int64_t llama_moe_cache::get_zs_max_tokens() const {
++    return pimpl->zs_max_tokens;
++}
++
+ void llama_moe_cache::set_zero_sync_force_sync(bool force) {
+     pimpl->zs_force_sync = force;
+ }
+ 
++void llama_moe_cache::release_zs_pins() {
++    for (auto & g : pimpl->groups) {
++        g.lru.zs_cur_gen = 0u;
++    }
++}
++
++bool llama_moe_cache::is_zs_in_cooldown() const {
++    return pimpl->zs_cooldown_left > 0;
++}
++
++void llama_moe_cache::record_zs_cooldown_tick() {
++    if (pimpl->zs_cooldown_left > 0) {
++        pimpl->zs_cooldown_left--;
++        if (pimpl->zs_cooldown_left == 0) {
++            pimpl->zs_hyst_samples = 0;
++            pimpl->zs_hyst_retries = 0;
++        }
++    }
++}
++
++void llama_moe_cache::record_zs_snap_us(int64_t us) {
++    if (us > 0) {
++        pimpl->zs_snap_us_sum += us;
++    }
++}
++
+ bool llama_moe_cache::arm_zs_miss_log(uint32_t ** out_ptr) {
+     if (out_ptr) { *out_ptr = nullptr; }
+     if (!is_zero_sync_lossless_configured() || pimpl->groups.empty()) {
+@@ -3243,19 +3396,26 @@ size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, boo
+         return 0;
+     }
+     const uint32_t raw_cnt = miss_log[0];
+-    overflow = (miss_log[2] != 0u) || (raw_cnt > 256u);
++    if (miss_log[2] != 0u || raw_cnt > 256u) {
++        overflow = true;
++        release_zs_pins();
++        return 0;
++    }
+     const uint32_t n_entries = std::min<uint32_t>(raw_cnt, 256u);
+     if (n_entries == 0u) {
+         return 0;
+     }
+ 
+-    // Collect and deduplicate (layer, expert) pairs
++    // Collect and deduplicate (layer, expert) pairs, plus rank-0/1 telemetry
+     std::vector<std::pair<int32_t, int32_t>> missed;
+     missed.reserve(n_entries);
+     for (uint32_t i = 0; i < n_entries; ++i) {
+         const uint32_t packed = miss_log[4u + i];
+-        const int32_t  il = (int32_t)((packed >> 16) & 0xFFFu);
+-        const int32_t  e  = (int32_t)(packed & 0xFFFFu);
++        const uint32_t rank   = (packed >> 28) & 0xFu;
++        const int32_t  il     = (int32_t)((packed >> 16) & 0xFFFu);
++        const int32_t  e      = (int32_t)(packed & 0xFFFFu);
++        if (rank == 0u) { pimpl->zs_r0_misses++; }
++        else if (rank == 1u) { pimpl->zs_r1_misses++; }
+         if (il < 0 || (size_t) il >= pimpl->layers.size()) {
+             continue;
+         }
+@@ -3275,6 +3435,28 @@ size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, boo
+         return 0;
+     }
+ 
++    // 0057 Atomic Pre-Check: verify every affected group has direct_vram and enough slots BEFORE mutating any state!
++    std::vector<size_t> grp_need(pimpl->groups.size(), 0);
++    for (const auto & [il, e] : missed) {
++        const auto & l = pimpl->layers[il];
++        const auto & g = pimpl->groups[l.ig];
++        const int32_t * slots = g.lru.slot_map[il];
++        if (slots == nullptr || slots[e] < g.n_slots) {
++            continue; // already cached
++        }
++        if (g.n_slots <= 0 || !pimpl->devices[g.id].direct_vram) {
++            overflow = true;
++            release_zs_pins();
++            return 0;
++        }
++        grp_need[l.ig]++;
++        if (grp_need[l.ig] > (size_t) g.n_slots) {
++            overflow = true;
++            release_zs_pins();
++            return 0;
++        }
++    }
++
+     // Bump pin generation on all groups so newly admitted slots in this retry cannot evict each other
+     for (auto & g : pimpl->groups) {
+         if (g.n_slots == 0) { continue; }
+@@ -3292,6 +3474,7 @@ size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, boo
+     pimpl->reqs.clear();
+     size_t admitted = 0;
+     size_t disk_bytes = 0;
++    const int64_t t_admit0 = pimpl->profile_enabled ? ggml_time_us() : 0;
+ 
+     for (const auto & [il, e] : missed) {
+         auto & l = pimpl->layers[il];
+@@ -3306,7 +3489,11 @@ size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, boo
+             break;
+         }
+ 
+-        const int32_t s = g.lru.victim(il);
++        const int32_t s = g.lru.victim_try(il);
++        if (s < 0) {
++            overflow = true;
++            break;
++        }
+         if (g.lru.key_of[s] >= 0) {
+             const int32_t old_il = g.lru.key_layer(g.lru.key_of[s]);
+             const int32_t old_e  = g.lru.key_expert(g.lru.key_of[s]);
+@@ -3325,7 +3512,7 @@ size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, boo
+         }
+ 
+         const int32_t key = g.lru.make_key(il, e);
+-        g.lru.use(il, key, 2.0f);
++        g.lru.use(il, key, pimpl->use_freq_evict ? 3.0f : 2.0f);
+         g.lru.key_of[s]     = key;
+         slots[e]            = s;
+         g.lru.transient[s]  = 0;
+@@ -3373,12 +3560,13 @@ size_t llama_moe_cache::admit_missed_experts_sync(const uint32_t * miss_log, boo
+         pimpl->stats_file.bytes  += disk_bytes;
+         pimpl->reqs.clear();
+     }
+-
+-    // Clear pin generation after batch completes so normal LRU can operate on subsequent steps
+-    for (auto & g : pimpl->groups) {
+-        g.lru.zs_cur_gen = 0u;
++    if (pimpl->profile_enabled) {
++        pimpl->zs_admit_us_sum += (ggml_time_us() - t_admit0);
+     }
+ 
++    // Always clear pin generation after batch completes so normal/fallback LRU never starves
++    release_zs_pins();
++
+     pimpl->stats_small.misses += admitted;
+     pimpl->stats_small.bytes  += disk_bytes;
+     pimpl->zs_retry_steps     += 1;
+@@ -3394,13 +3582,45 @@ void llama_moe_cache::record_zs_step(bool hit_first_try, bool sync_fallback) {
+     if (sync_fallback) {
+         pimpl->zs_sync_fallbacks += 1;
+     }
++    // 0057 Adaptive Zero-Sync Hysteresis (actual retry-rate driven, N_probe=8, reset window on cooldown)
++    if (pimpl->zs_hyst_max_retry_pct > 0 && !sync_fallback) {
++        pimpl->zs_hyst_samples++;
++        if (!hit_first_try) {
++            pimpl->zs_hyst_retries++;
++        }
++        if (pimpl->zs_hyst_samples >= 8) {
++            if (pimpl->zs_hyst_retries * 100 > pimpl->zs_hyst_max_retry_pct * pimpl->zs_hyst_samples) {
++                pimpl->zs_cooldown_left = pimpl->zs_hyst_cooldown;
++                LLAMA_LOG_WARN("llama_moe_cache: zs-hysteresis pause %d steps (retries=%d/%d > %d%%)\n",
++                    pimpl->zs_cooldown_left, pimpl->zs_hyst_retries, pimpl->zs_hyst_samples, pimpl->zs_hyst_max_retry_pct);
++                pimpl->zs_hyst_samples = 0;
++                pimpl->zs_hyst_retries = 0;
++            } else if (pimpl->zs_hyst_samples >= 16) {
++                // Smooth rolling half-life reset
++                pimpl->zs_hyst_samples = 8;
++                pimpl->zs_hyst_retries = (pimpl->zs_hyst_retries + 1) / 2;
++            }
++        }
++    }
+     if (pimpl->zs_steps % 100 == 0) {
+-        LLAMA_LOG_WARN("llama_moe_cache: zs-lossless (%s, strict_ranks=%u): steps=%llu, hit1=%llu (%.1f%%), retries=%llu, sync_fb=%llu, admitted=%llu\n",
+-            pimpl->is_mtp_cache ? "MTP" : "main", pimpl->zs_strict_ranks,
+-            (unsigned long long) pimpl->zs_steps, (unsigned long long) pimpl->zs_hit_steps,
+-            100.0 * pimpl->zs_hit_steps / pimpl->zs_steps,
+-            (unsigned long long) pimpl->zs_retry_steps, (unsigned long long) pimpl->zs_sync_fallbacks,
+-            (unsigned long long) pimpl->zs_admitted_exp);
++        if (pimpl->profile_enabled) {
++            LLAMA_LOG_WARN("llama_moe_cache: zs-prof (%s, strict=%u): steps=%llu, hit1=%llu (%.1f%%), retries=%llu, sync_fb=%llu, admitted=%llu (r0=%llu, r1=%llu), snap=%.2fms/step, admit=%.2fms/retry\n",
++                pimpl->is_mtp_cache ? "MTP" : "main", pimpl->zs_strict_ranks,
++                (unsigned long long) pimpl->zs_steps, (unsigned long long) pimpl->zs_hit_steps,
++                100.0 * pimpl->zs_hit_steps / pimpl->zs_steps,
++                (unsigned long long) pimpl->zs_retry_steps, (unsigned long long) pimpl->zs_sync_fallbacks,
++                (unsigned long long) pimpl->zs_admitted_exp,
++                (unsigned long long) pimpl->zs_r0_misses, (unsigned long long) pimpl->zs_r1_misses,
++                (double) pimpl->zs_snap_us_sum / (1000.0 * pimpl->zs_steps),
++                pimpl->zs_retry_steps ? ((double) pimpl->zs_admit_us_sum / (1000.0 * pimpl->zs_retry_steps)) : 0.0);
++        } else {
++            LLAMA_LOG_WARN("llama_moe_cache: zs-lossless (%s, strict_ranks=%u): steps=%llu, hit1=%llu (%.1f%%), retries=%llu, sync_fb=%llu, admitted=%llu\n",
++                pimpl->is_mtp_cache ? "MTP" : "main", pimpl->zs_strict_ranks,
++                (unsigned long long) pimpl->zs_steps, (unsigned long long) pimpl->zs_hit_steps,
++                100.0 * pimpl->zs_hit_steps / pimpl->zs_steps,
++                (unsigned long long) pimpl->zs_retry_steps, (unsigned long long) pimpl->zs_sync_fallbacks,
++                (unsigned long long) pimpl->zs_admitted_exp);
++        }
+     }
+ }
+ 
+@@ -3413,7 +3633,8 @@ ggml_tensor * llama_moe_cache::get_bias_tensor(int32_t il, int64_t n_tokens) con
+             }
+         }
+     }
+-    if (pimpl->cache_bias <= 0.0f || n_tokens > pimpl->opt_max_tok) {
++    if ((pimpl->cache_bias <= 0.0f && pimpl->logit_bias <= 0.0f && pimpl->core_logit_bias <= 0.0f) ||
++        n_tokens > pimpl->opt_max_tok) {
+         return nullptr;
+     }
+     if (il < 0 || (size_t) il >= pimpl->layers.size()) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 116e026..394b833 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -77,12 +77,17 @@ public:
+     // true when 0054/0056b GPU-side 1-graph zero-sync decode is armed and cache is warm for n_tokens
+     bool is_zero_sync_active(int64_t n_tokens) const;
+ 
+-    // 0056c: lossless GPU zero-sync mode (PS5LM_MOE_GPU_ZERO_SYNC=2)
++    // 0056c/0057: lossless GPU zero-sync mode (PS5LM_MOE_GPU_ZERO_SYNC=2)
+     bool     is_zero_sync_lossless_configured() const;
+     void     disable_zero_sync_lossless();
+     uint32_t get_zero_sync_strict_ranks() const;
+     uint32_t get_zs_max_seqs() const;
++    int64_t  get_zs_max_tokens() const;
+     void     set_zero_sync_force_sync(bool force);
++    void     release_zs_pins();
++    bool     is_zs_in_cooldown() const;
++    void     record_zs_cooldown_tick();
++    void     record_zs_snap_us(int64_t us);
+     bool     arm_zs_miss_log(uint32_t ** out_ptr);
+     void     disarm_zs_miss_log();
+     bool     zs_snapshot(const ggml_zs_snap_region * regions, size_t n_regions, bool restore);
